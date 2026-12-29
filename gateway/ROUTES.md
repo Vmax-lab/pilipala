@@ -1,9 +1,9 @@
 # Jellyfin 12.4 播放路由核对
 
-核过[七个控制器的原版代码](https://github.com/jellyfin/jellyfin/tree/v12.4/Jellyfin.Api/Controllers)，共 38 个方法与路径组合。表内省略开头的斜线，行号指同名 Controller.cs。部署使用空 Base URL，外层只转发 9002，禁止直通 8097 和 9003。升级时按新版路由重新核对，尤其注意新加的流、片段和提取接口。
+核过[七个控制器的原版代码](https://github.com/jellyfin/jellyfin/tree/v12.4/Jellyfin.Api/Controllers)，共 38 个方法与路径组合。表内省略开头的斜线，行号指同名 Controller.cs。部署使用空 Base URL，外层只转发 9002，禁止直通 8097 和 9003。升级时按新版路由重新核对，尤其注意新加的流、片段和提取接口。各客户端的实际请求见[客户端手册](../docs/clients.md)。
 
-- **直链**要求当前账号可播放、能查看条目、唯一确定片源。按路径段解码一次再编码，包含中文和空格的路径与已转义路径结果一致。只取经过 9003 换域名的 302。没有服务器转码、切片或代传，依赖 HLS 转码的播放器可能无法播放。
-- **外挂**也逐次检查账号和条目。只把指定片源内唯一匹配索引、类型为 Subtitle 且 IsExternal 为真的请求交回 Jellyfin。两个流接口支持查询参数覆盖路径，条目、片源或索引不一致及重复参数均拒绝。附件和内嵌字幕可能提取整部视频，直接拒绝。
+- **直链**要求当前账号可播放、能查看条目、唯一确定片源。按路径段解码一次再编码，包含中文和空格的路径与已转义路径结果一致。只取经过 9003 换域名的 302。容器名为空时的 `stream.` 也走此检查。没有服务器转码、切片或代传，依赖 HLS 转码的播放器可能无法播放。
+- **外挂**也逐次检查账号和条目。只允许指定片源内唯一匹配索引的本地外挂文本。查询参数覆盖条目、片源、索引或格式时，冲突或重复均拒绝。附件和内嵌字幕的提取请求直接拒绝。
 - **原生**保留请求方法、登录头及 Jellyfin 的访问控制。管理接口不由网关授权。下表以外的条目下载和原文件入口也固定拒绝。
 
 | 控制器及行号 | 方法 | 路径 | 处理 |
@@ -31,4 +31,16 @@
 | Subtitle 419 | POST | `Videos/{id}/Subtitles` | 原生 |
 | Subtitle 536、587 | GET | `FallbackFont/Fonts`、`FallbackFont/Fonts/{name}` | 原生 |
 
-即使使用外挂文字字幕，[SubtitleEncoder](https://github.com/jellyfin/jellyfin/blob/v12.4/MediaBrowser.MediaEncoding/Subtitles/SubtitleEncoder.cs#L128) 也先调带探测的片源查询，再读字幕。启用外挂字幕时仍可能触发 STRM 预读，需要实测开播和切换耗时。文件名带换行、控制字符、反斜杠、问号、井号、父目录段、编码斜线或二次转义时拒绝取直链。
+## 播放信息与字幕
+
+`GET/POST /Items/{id}/PlaybackInfo` 在验证用户和条目后优先使用已有视频流。没有视频流时才原样提交给 Jellyfin 探测。两条路径都将 HTTP 片源改为 `File`，允许直放和静态流，移除路径、转码 URL 和原始请求头。这样 Web 和 Desktop 会向本网关请求视频。流请求会再次复查权限、片源编号和 STRM 前缀。
+
+内嵌轨标为 `Embed`。本地外挂只接受 `/library/` 下扩展名和编码匹配的 SRT、ASS、SSA、VTT。按客户端的 `SubtitleProfiles` 选择格式。只用标准 `MediaBrowser` 头或 `ApiKey` 中的 32 位十六进制令牌拼同源相对地址。`PlaybackInfo` 和成功的字幕响应均带 `Cache-Control: private, no-store`。外层代理也须禁记请求参数、头和跳转地址。
+
+nginx 与 Jellyfin 只读挂载同一份 `/library`。nginx 工作进程需要目录遍历权和字幕文件读取权。路径来自通过权限检查的条目详情，不接受调用者提供文件名。拒绝越界、含 `..` 或反斜杠的路径，两个内部入口都用 `disable_symlinks on` 检查普通文件。库目录仅由受信的入库服务写入。
+
+- 同格式字幕和 SSA 到 ASS 由内部位置直接返回，拖动也无需再读 STRM。要求额外时间映射的 VTT 仍需交给 Jellyfin。文件应在入库时保存为 UTF-8，直读保留原始字节。
+- 需要转换时，[Jellyfin 的字幕编码器](https://github.com/jellyfin/jellyfin/blob/v12.4/MediaBrowser.MediaEncoding/Subtitles/SubtitleEncoder.cs#L128)会[重新探测 STRM](https://github.com/jellyfin/jellyfin/blob/v12.4/Emby.Server.Implementations/Library/MediaSourceManager.cs#L184)。网关在每次验权并检查文件后，按条目、片源、字幕序号和目标格式查缓存。合并并发请求，仅缓存完整的 200 响应，期限一天、总量上限 100 MiB。非零时间偏移、播放列表和额外转换参数绕过缓存。原位替换同一轨的字幕后，转换结果最多滞后一天。
+- 隔离环境用官方 12.4 和合成 MKV 逐次统计视频源 GET。冷播放信息一次，已有视频流后的请求为零。连续两次取 SRT 都为零。JS 和 VTT 各首次一次、第二次零次。请求提取内嵌字幕返回 403，视频源未被读取。
+
+STRM 文件名带换行、控制字符、反斜杠、问号、井号、父目录段、编码斜线或二次转义时拒绝取直链。

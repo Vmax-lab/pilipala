@@ -4,6 +4,8 @@
 
 > 还在试用阶段，接口和配置可能会变。
 
+观看前先看[客户端选择和登录方法](docs/clients.md)。Apple 芯片 Mac 推荐带 mpv 的 Jellyfin Desktop，iPhone、iPad 和 Apple TV 推荐 Swiftfin。
+
 ```mermaid
 flowchart LR
     A[播放器] --> B[nginx + njs]
@@ -31,11 +33,13 @@ Jellyfin 和 MoviePilot 各自默认限用 2 GiB 内存，进程和线程合计�
 
 1. Linux 宿主只把网关接到已有的 HTTPS 入口。Jellyfin 12.4 的 HTTP 服务仅绑定 `127.0.0.1:8097`，不对外发布。关闭用户转码、重封装和下载，关闭匿名访问，控制好受信代理和外部访问权限。先在独立端口验证，保留原入口。
 2. 将 [配置示例](deploy/media.env.example) 复制到仓库外的 `/etc/pilipala/media.env`。目录设为 0700，文件由 root 持有并设为 0600。文件会由 sh 读取，只填可信的简单赋值。将 `OPENLIST_ORIGIN` 设为只在本地可达的 OpenList 根地址，不带末尾斜线。`STRM_PREFIX` 必须为 `http://127.0.0.1:9003/d/存储名/目录/` 这样的完整前缀，末尾保留斜线。两端使用同一份新 STRM 目录，保留旧库供撤回。Jellyfin 需要与网关共用回环网络，建议按版本核准后用 `JELLYFIN_FFmpeg__probesize=50M`、`JELLYFIN_FFmpeg__analyzeduration=10M`，抽查多音轨与字幕。
-3. 在仓库顶层执行以下命令试装。挂载脚本和模板时只读，容器启动时由官方入口展开模板。
+3. 在仓库顶层执行以下命令试装。先将下例的 `MEDIA_ROOT` 改为与 Jellyfin 相同的媒体根目录。网关只读挂载脚本、模板和媒体库，须能遍历库目录并读取外挂字幕。
 
 ```sh
+MEDIA_ROOT=/srv/pilipala
 docker run -d --name pilipala-test --network host \
   --env-file /etc/pilipala/media.env -e NGINX_ENVSUBST_OUTPUT_DIR=/etc/nginx \
+  --mount "type=bind,src=$MEDIA_ROOT/library,dst=/library,readonly" \
   -v "$PWD/gateway:/etc/nginx/templates:ro" nginx:1.31.11-alpine
 ```
 
@@ -44,10 +48,10 @@ docker run -d --name pilipala-test --network host \
 
 ## 播放规则
 
-- [Jellyfin 的鉴权实现](https://github.com/jellyfin/jellyfin/blob/v12.4/Jellyfin.Server.Implementations/Security/AuthorizationContext.cs) 支持 `Authorization: MediaBrowser Token="…"` 和查询参数 `ApiKey`。网关透传来客身份，不自行解析令牌。建议保持旧鉴权关闭。只有确证设备依赖旧字段且无法升级时才评估开启。旧字段包括 `X-Emby-Token`、`X-MediaBrowser-Token`、`api_key` 和旧授权头。
+- [Jellyfin 的鉴权实现](https://github.com/jellyfin/jellyfin/blob/v12.4/Jellyfin.Server.Implementations/Security/AuthorizationContext.cs) 支持 `Authorization: MediaBrowser Token="…"` 和查询参数 `ApiKey`。登录信息原样交给 Jellyfin 判断。通过用户与条目检查后，网关仅为当前请求的本地外挂文本字幕拼接含已校验令牌的同源相对地址。播放信息禁止缓存。保持旧鉴权关闭。旧字段包括 `X-Emby-Token`、`X-MediaBrowser-Token`、`api_key` 和旧授权头。
 - 视频和音频由 [Users/Me](https://github.com/jellyfin/jellyfin/blob/v12.4/Jellyfin.Api/Controllers/UserController.cs#L581) 和[条目详情](https://github.com/jellyfin/jellyfin/blob/v12.4/Jellyfin.Api/Controllers/UserLibraryController.cs#L82) 判定。两者必须都通过，多片源必须点明编号。拖动不额外调用会[触发 STRM 探测](https://github.com/jellyfin/jellyfin/blob/v12.4/Emby.Server.Implementations/Library/MediaSourceManager.cs#L184)的 PlaybackInfo。
-- 播放器 GET 或 POST 请求 [PlaybackInfo](https://github.com/jellyfin/jellyfin/blob/v12.4/Jellyfin.Api/Controllers/MediaInfoController.cs#L119) 也逐次检查用户和条目。按 MediaSourceId 选择，查询参数优先于正文，编号忽略大小写。已有视频流时直接返回详情里的片源、关闭转码并生成新的 32 位十六进制 PlaySessionId。无匹配时按[原生响应](https://github.com/jellyfin/jellyfin/blob/v12.4/Jellyfin.Api/Helpers/MediaInfoHelper.cs#L104)返回 NoCompatibleStream。缺视频流时保留原请求交给 Jellyfin。两条路径的 JSON 都移除 OpenList 前缀。本方案用于直放点播库，快速响应不做设备转码协商。
-- 拒绝下载、原文件、万能音频、附件和内嵌字幕。仅放行核对过的外挂字幕。图片、WebSocket 和常规页面走原服务。参见 [12.4 路由清单](gateway/ROUTES.md)。直链只接受 OpenList 的 302，核对域名及可识别的过期时间。OpenList 不接收用户认证头。非法路径、陌生域名、过期直链或无效上游响应返回 502。禁用访问详情日志，网关只记状态码和耗时。
+- 播放器 GET 或 POST 请求 [PlaybackInfo](https://github.com/jellyfin/jellyfin/blob/v12.4/Jellyfin.Api/Controllers/MediaInfoController.cs#L119) 也逐次检查用户和条目。按 MediaSourceId 选择，查询参数优先于正文，编号忽略大小写。已有视频流时直接返回详情里的片源、关闭转码并生成新的 32 位十六进制 PlaySessionId。无匹配时按[原生响应](https://github.com/jellyfin/jellyfin/blob/v12.4/Jellyfin.Api/Helpers/MediaInfoHelper.cs#L104)返回 NoCompatibleStream。缺视频流时保留原请求交给 Jellyfin。两条路径均移除片源和字幕文件路径，使用经网关验权的静态流。本方案用于直放点播库，快速响应不做设备转码协商。
+- 拒绝下载、原文件、万能音频、附件和内嵌字幕提取。内嵌轨随原片播放。经核对的外挂文本可同格式直读，完整转换结果最多缓存一天，每次先复查权限。图片、WebSocket 和常规页面走原服务。参见 [12.4 路由清单](gateway/ROUTES.md)。直链只接受 OpenList 的 302，核对域名及可识别的过期时间。OpenList 不接收用户认证头。非法路径、陌生域名、过期直链或无效上游响应返回 502。禁用访问详情日志，网关只记状态码和耗时。
 - [Infuse 8.5.2 更新记录](https://firecore.com/releases)提到适配 Jellyfin 12，未说明每个请求使用什么字段。试装时先关旧鉴权，实测登录、浏览、开播和拖动。排查只记录是否带标准或旧字段，禁止记录值。
 
 ## 播放抽查

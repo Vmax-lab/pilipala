@@ -5,6 +5,11 @@ events { worker_connections 512; }
 
 http {
     js_import play from /etc/nginx/templates/play.js;
+    js_var $sidecar;
+    js_var $subtitle_key;
+    proxy_cache_path /var/cache/nginx/subtitles levels=1:2 keys_zone=subtitles:1m max_size=100m inactive=1d use_temp_path=off;
+    map $subtitle_key $skip_cache { '' 1; default 0; }
+    map $upstream_status $not_ok { 200 0; default 1; }
     js_fetch_timeout 5s;
     js_fetch_max_response_buffer_size 16k;
     subrequest_output_buffer_size 2m;
@@ -42,10 +47,18 @@ http {
         location ~* ^/Videos/[^/]+/[^/]+/Subtitles/ {
             js_content play.redirect;
         }
-        location ~* ^/(Videos|Audio)/[^/]+/(stream(\.[^/]+)?/?$|hls1?/|(?:live|main|master)\.m3u8/?$) {
+        location ~* ^/(Videos|Audio)/[^/]+/(stream(\.[^/]*)?/?$|hls1?/|(?:live|main|master)\.m3u8/?$) {
             add_header Cache-Control "private, no-store" always;
             add_header Referrer-Policy no-referrer always;
             js_content play.redirect;
+        }
+        location ~ ^/_sidecar\.(srt|ass|ssa|vtt)$ {
+            internal;
+            disable_symlinks on;
+            if (!-f $sidecar) { return 403; }
+            alias $sidecar;
+            types { application/x-subrip srt; text/x-ssa ass ssa; text/vtt vtt; }
+            add_header Cache-Control "private, no-store" always;
         }
         location ^~ /_check/ {
             internal;
@@ -76,6 +89,22 @@ http {
                 client_body_buffer_size 1m;
                 add_header Cache-Control "private, no-store" always;
                 js_content play.info;
+            }
+            location ^~ /_subtitle/ {
+                internal;
+                disable_symlinks on;
+                if (!-f $sidecar) { return 403; }
+                proxy_pass http://127.0.0.1:8097/;
+                proxy_cache subtitles;
+                proxy_cache_key $subtitle_key;
+                proxy_cache_bypass $skip_cache;
+                proxy_no_cache $skip_cache $not_ok;
+                proxy_cache_valid 200 1d;
+                proxy_cache_lock on;
+                proxy_cache_lock_timeout 1m;
+                proxy_cache_lock_age 1m;
+                proxy_hide_header Cache-Control;
+                add_header Cache-Control "private, no-store" always;
             }
             location ^~ /_native/ {
                 internal;
