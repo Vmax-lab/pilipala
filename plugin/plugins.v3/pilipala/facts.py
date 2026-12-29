@@ -1,5 +1,10 @@
 """One package of MoviePilot evidence. Keep default episode IDs, never infer a new numbering."""
+from contextlib import contextmanager
+from contextvars import ContextVar
+from datetime import datetime
 from functools import cache
+from zoneinfo import ZoneInfo
+import unicodedata
 from pathlib import Path
 import re
 
@@ -28,20 +33,66 @@ def tmdb_id(media):
         return identity
 
 
-def _search(api, title):
-    """Do not let an incomplete first page turn a remake into a unique match."""
+TOO_MANY = '同名作品太多，请在文件夹名里写上年份'
+_session = ContextVar('intake_evidence', default=None)
+
+
+@contextmanager
+def batch():
+    """Share lookups across packages during one scan, never across preview/confirm."""
+    token = _session.set({})
+    try:
+        yield
+    finally:
+        _session.reset(token)
+
+
+def _search(api, title, kind=None, year=None):
     results = []
     page = 1
     while True:
-        rows = api.search.multi(term=title, page=page)
+        if kind == 'movie':
+            rows = api.search.movies(term=title, year=year, page=page)
+        elif kind == 'episode':
+            rows = api.search.tv_shows(term=title, release_year=year, page=page)
+        else:
+            rows = api.search.multi(term=title, page=page)
         pages = api.search.total_pages
         _check(isinstance(rows, list) and api.search.page == page and type(pages) is int and
-               0 <= pages <= 5 and (rows or pages <= 1))
+               pages >= 0 and type(api.search.total_results) is int and (rows or pages <= 1))
+        if pages > 5:
+            return None  # A broad query is not a broken page.
         results.extend(rows)
         if page >= pages:
             _check(len(results) == api.search.total_results)
             return results
         page += 1
+
+
+def _normalize(text):
+    return re.sub(r'[\W_]', '', unicodedata.normalize('NFKC', text).casefold())
+
+
+def _candidates(api, search, title, path, picked, entry):
+    rows = search(api, title)
+    if rows is not None:
+        return {('movie' if r['media_type'] == 'movie' else 'episode', int(r['id']))
+                for r in rows if r['media_type'] in ('movie', 'tv')}
+    years = set(re.findall(r'(?<!\d)(?:19|20)\d\d(?!\d)', str(path.with_suffix(''))))
+    if len(years) == 1:
+        entry['require_mp'] = True
+        narrowed = set()
+        for kind in ('movie', 'episode'):
+            rows = search(api, title, kind, int(next(iter(years))))
+            if rows is None:
+                break
+            narrowed.update((kind, int(r['id'])) for r in rows)
+        else:
+            if not picked:
+                entry['error'] = '按年份检索后整理器仍未确认作品。'
+            return narrowed
+    entry['error'] = TOO_MANY
+    return set()
 
 
 def _groups(api, identity):
@@ -70,9 +121,15 @@ def _detail(api, kind, identity):
     media = dict(kind=kind, media_id=identity, title=raw[field], aliases=sorted(filter(None, names)),
                  year=_year(raw.get('first_air_date' if tv else 'release_date')),
                  genre_ids=[g['id'] for g in raw.get('genres', [])], countries=raw.get('origin_country') or [])
-    if tv:
+    return media, raw['seasons'] if tv else []
+
+
+def _complete(api, kind, identity, lookup):
+    basic, rows = lookup(api, kind, identity)
+    media = dict(basic)
+    if kind == 'episode':
         seasons, years, details = {}, {}, {}
-        for season in raw['seasons']:
+        for season in rows:
             number = season['season_number']
             _check(type(number) is int and number >= 0 and str(number) not in seasons)
             if not season['episode_count']:
@@ -94,10 +151,15 @@ def _detail(api, kind, identity):
 
 def gather(files):
     """The host caches TMDB responses. These additional caches live only for this batch and locale."""
-    api, chain = TmdbApi(), MediaChain()
-    search, detail, groups = cache(_search), cache(_detail), cache(_groups)
-    recognized = {}
-    result = {f.path: {'candidates': []} for f in files}
+    session = _session.get()
+    if session is None:
+        session = {}
+    if not session:
+        session.update(api=TmdbApi(), chain=MediaChain(), search=cache(_search), basic=cache(_detail),
+                       complete=cache(_complete), groups=cache(_groups), recognized={})
+    api, chain, recognized = session['api'], session['chain'], session['recognized']
+    today = datetime.now(ZoneInfo(str(settings.TZ))).date().isoformat()
+    result = {f.path: {'today': today, 'candidates': []} for f in files}
     for file in files:
         path = Path(file.path)
         if path.suffix.lower() not in settings.RMT_MEDIAEXT or path.suffix.lower() == '.strm':
@@ -124,22 +186,22 @@ def gather(files):
             title = title or (found and found.title)
             if not title:
                 continue
+            hits = _candidates(api, session['search'], title, path, picked, entry)
             candidates = {picked} if picked else set()
-            for row in search(api, title):
-                if row['media_type'] not in ('tv', 'movie'):
-                    continue
-                kind = 'episode' if row['media_type'] == 'tv' else 'movie'
-                candidates.add((kind, int(row['id'])))
-            # Never truncate an ambiguous result set to the likeliest few hits.
-            if len(candidates) > 8:
-                entry['error'] = '候选过多，请补充准确片名或首播年份。'
-                continue
+            source = _normalize(str(path.with_suffix('')))
+            for kind, identity in sorted(hits):
+                basic, _ = session['basic'](api, kind, identity)
+                if any((key := _normalize(name)) and key in source for name in [basic['title'], *basic['aliases']]):
+                    candidates.add((kind, identity))
+            if len(candidates) > 20:
+                entry['error'] = TOO_MANY
+                candidates = {picked} if picked else set()
             for kind, identity in sorted(candidates):
-                candidate = dict(detail(api, kind, identity))
+                candidate = dict(session['complete'](api, kind, identity, session['basic']))
                 if (kind == 'episode' and 16 in candidate['genre_ids'] and
                         (re.search(r'(?i)part|分割|クール|下半|final|ova|oad|特典|特别|绝对|第.+部', file.path)
                          or not re.search(r'(?i)S\d+E\d+', file.path))):
-                    candidate['groups'] = groups(api, identity)
+                    candidate['groups'] = session['groups'](api, identity)
                 entry['candidates'].append(candidate)
         except Exception as error:
             # A missing page is not a negative search result. Stop querying this package.
