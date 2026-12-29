@@ -360,6 +360,45 @@ def test_continuous_seasons():
     assert run("远航年鉴 S02E1100.mkv", [long]).action == "hold"
 
 
+def long_number_cases():
+    series = tv(103, "纸船电台", 2014, [])
+    for s, (start, end) in enumerate(((1, 479), (480, 719), (720, 1079), (1080, 1201)), 1):
+        series["seasons"][str(s)] = {str(i): 3000 * s + i for i in range(start, end + 1)}
+    for n, s in ((360, 1), (480, 2), (540, 2), (720, 3), (1080, 4)):
+        for tag in (f"第{n}話 [08]", f"第{n}话 [09][1080p]", f"S0{s}E{n + 1} 第{n}話",
+                    f"{n}", f"[{n}]", f"[{n}p]", f"- {n}p", f"[{n}i]", f"- {n}1 [1080p]", f"[{n}2]"):
+            yield series, tag, n, None
+        for tag in (f"第{n}話", f"第{n}集 [1080p]", f"- {n} [1080p]", f"EP {n}", f"S0{s}E{n}"):
+            yield series, tag, n, s
+    for tag in ("[7204]", "[10801]", "第1080話 [08]", "1920x1080", "第2001话", "[1080p]"):
+        yield series, tag, 1080, None
+    for tag in ("- 108001 [08]", "E720123 [09]", "[480102] [08]", "第360100話 [08]"):
+        yield series, tag, 8, None
+    yield series, "S01E08 [1080p]", 8, 1
+    yield series, "第08話 [1920x1080]", 8, 1
+    extended = deepcopy(series)
+    extended["seasons"]["5"] = {str(n): 15000 + n for n in range(1202, 2161)}
+    for n in (1999, 2001, 2014, 2026, 2160):
+        for tag in (f"第{n}话", f"第{n}集 [1080p]", f"Episode {n}", f"S05E{n}"):
+            yield extended, tag, n, 5
+        for tag in (f"第{n}话 [08]", f"(2001) 第{n}話", f"[{n}]"):
+            yield extended, tag, n, None
+    yield extended, "(2014) 第2001話", 2001, 5
+    yield extended, "(2014) 第08話", 8, 1
+
+
+def test_continuous_number_boundaries():
+    for item, suffix, n, season in long_number_cases():
+        path = f"{item['title']} {suffix}.mkv"
+        mp = dict(kind="episode", media_id=item["media_id"], season=None, episodes=[n])
+        v = run(path, [item], mp=mp)
+        if season is None:
+            assert v.action == "hold" and not v.dest, (path, v)
+        else:
+            assert (v.action, v.season, v.episodes) == ("episode", season, (n,)), (path, v)
+            assert rules["source_number"](file(path), {path: dict(candidates=[item], mp=mp)}) == str(n)
+
+
 def test_anime_original_episode_ids():
     group = dict(id="g", season=7)
     path = "云灯环线 OVA 01.mkv"

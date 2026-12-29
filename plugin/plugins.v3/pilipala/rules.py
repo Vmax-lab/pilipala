@@ -77,7 +77,8 @@ _FIELD_MARKERS = (
     ("unresolved", r"(?:映像)?特典(?:映像|动画|動画)?|pv *[+&] *cm|cm *[+&] *pv"),
 )
 _FRAMES = r"(?<!\d)\d{1,3}(?:\.\d+)?\s*(?:fps|帧|幀)(?![a-z0-9])"
-_TECH = re.compile(_FRAMES + r"|(?<![a-z0-9])(?:\d{3,4}[pi]|\d{3,5}x\d{3,5}|\d+bit|\d+min|4k|hd|"
+_PIXELS = re.compile(r"(?<![a-z0-9])(?:\d{3,4}[pi]|\d{3,5}x\d{3,5})(?![a-z0-9])")
+_TECH = re.compile(_FRAMES + "|" + _PIXELS.pattern + r"|(?<![a-z0-9])(?:\d+bit|\d+min|4k|hd|"
                    r"web(?:[. _-]?dl|rip)?|bd(?:rip)?|blu[. _-]?ray|[hx]\.?26[45]|av1|hevc|avc|jp|"
                    r"(?:aac|flac|dts|ddp?|ac-?3|opus)(?:x\d+|[. _-]?\d\.\d)?)(?![a-z0-9])")
 _MARKED_NUMBER = r"(?: *(?:ep?)? *\d+s?(?: +\d+)?)?(?: *v\d+)?"
@@ -225,7 +226,7 @@ def _choose(stem, entry, override):
             continue
         text = _ID.sub(_blank, text)
         season = _season(text)
-        years = set(map(int, _YEAR.findall(text)))
+        years = set(map(int, _YEAR.findall(_outside_episodes(text))))
         allowed = {candidate["year"], candidate.get("season_years", {}).get(str(season))}
         if years - allowed:
             continue
@@ -269,7 +270,7 @@ class _Release(NamedTuple):
     pattern: list
 
 
-_AMOUNT = r"\d{1,5}(?:\.\d{1,2}(?!\d))?"
+_AMOUNT = r"\d+(?:\.\d{1,2}(?!\d))?"
 _EXPLICIT = re.compile(r"(?<![a-z])(?:ep(?:isode)?|e)[. _-]*(" + _AMOUNT +
                        r")(?:(?:[~-]e?|e)(" + _AMOUNT + r"))?(?!\d)|"
                        r"(?<![a-z0-9])\d{1,2}x(\d{1,3})(?!\d)")
@@ -277,13 +278,19 @@ _CHAPTER = re.compile(r"第(" + _AMOUNT + r"|" + _NUM + r")[集话話]")
 _INTERVAL = re.compile(r"(\d+)\s*(?:[-~〜–—至到_+&,、|]|to|(?:\.\s*){2,})\s*(?:ep?|第)?\s*(\d+)")
 _BARE = re.compile(r"(?<![^\W_])(" + _AMOUNT + r")(?:[-~](" + _AMOUNT +
                    r"))?(?=(?:v\d+|fin|end)\b|[\W_]|$)")
-_NO_NUMBER = re.compile(_FRAMES + r"|(?<![a-z0-9])(?:19|20)\d{2}(?![a-z0-9])|(?<![a-z0-9])(?:360|480|540|720|1080|2160|4320)[pi]?"
+_HEIGHT = re.compile(r"360|480|540|720|1080|2160|4320")
+_NO_NUMBER = re.compile(_FRAMES + "|" + _YEAR.pattern +
                         r"|\b(?:\d{3,5}x\d{3,5}|[hx][. ]?26[45]|aac|dts|ddp?|flac|av1|vol|disc|cd|repack)"
                         r"(?:[. _-]*\d(?:\.\d)?)?\b|\b[0-9a-f]{8}\b|(?<!\d)[257]\.1\b")
 
 
 def _blank(match):
     return " " * len(match[0])
+
+
+def _outside_episodes(text):
+    # Keep offsets intact so a year in a marked episode cannot choose a remake.
+    return _CHAPTER.sub(_blank, _EXPLICIT.sub(_blank, text))
 
 
 def _key(raw):
@@ -298,7 +305,9 @@ def _release(stem, text):
     _require(not re.search(r"合集|全集|合辑|先行版|[(\[\s][上下][)\]]|(?:集|话|話)[上下]$|"
                            r"(?<![a-z])e(?:p)?\d+[a-d](?![a-z])", leaf),
              "范围或分片不明确。")
-    clean = _NO_NUMBER.sub(_blank, _TECH.sub(_blank, leaf))
+    clean = _TECH.sub(_blank, leaf)
+    outside = _outside_episodes(clean)
+    clean = _NO_NUMBER.sub(lambda m: _blank(m) if outside[m.start():m.end()] == m[0] else m[0], clean)
     clean = _SEGMENT.sub(_blank, clean)
     # Inspect both endpoints before the token matcher can backtrack to a single number.
     spans = list(_INTERVAL.finditer(_SEASON.sub(_blank, clean)))
@@ -316,6 +325,10 @@ def _release(stem, text):
         clean = re.sub(r"[总總]集篇\s+\d{1,2}(?![.\d])", _blank, clean)
     clean = re.sub(_SPECIAL, _blank, clean)
     bare = list(_BARE.finditer(clean))
+    for token in bare:
+        if any(_HEIGHT.fullmatch(n) for n in token.groups() if n):
+            _require(re.search(r"(?:^|\s)-\s*$", leaf[:token.start()]) and _PIXELS.search(leaf[token.end():]),
+                     "裸号与画质数字相同，缺少独立的发行号和画质标记。")
     others = chapters + bare
     _require(len(explicit) <= 1 and len(others) <= 1, "存在多组集号，需核对编号关系。")
     local = ()
