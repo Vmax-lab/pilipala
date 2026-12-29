@@ -148,6 +148,47 @@ class Gateway(unittest.TestCase):
         for name in ('X-Forwarded-For', 'X-Real-IP'):
             self.assertEqual(CALLS[-1][2].get(name), '127.0.0.2')
 
+    def test_login_burst_is_shared_only_by_authentication_requests(self):
+        client = {'X-Forwarded-For': '198.51.100.22'}
+        login = '/Users/AuthenticateByName'
+        paths = [login, '/EMBY/uSeRs/AuthenticateByName/?a=1', '/quickconnect/authorize',
+                 '/Users/AuthenticateWithQuickConnect', '/emby/QuickConnect/Authorize',
+                 '/Users/' + ITEM + '/Authenticate']
+        for i in range(16):
+            status = fetch(paths[i % len(paths)], method='POST', **client)[0]
+            self.assertEqual(status, 200 if i < 6 else 429, i + 1)
+        self.assertEqual(fetch(login, method='POST', **{'X-Forwarded-For': '198.51.100.23'})[0], 200)
+        for path in ['/Items/' + ITEM + '/Images/Primary', '/QuickConnect/Connect', '/Users/Me']:
+            self.assertEqual(fetch(path, **client)[0], 200)
+        self.assertEqual(fetch('/QuickConnect/Initiate', method='POST', **client)[0], 200)
+        self.assertEqual(fetch(**client)[0], 302)
+
+    def test_login_ipv6_uses_the_first_64_bits(self):
+        def login(address):
+            return fetch('/Users/AuthenticateByName', method='POST', **{'X-Forwarded-For': address})[0]
+
+        # Include zero and newline bytes in the binary address.
+        for i in range(1, 7):
+            self.assertEqual(login(f'2001:db8:a:1::{i}'), 200)
+        self.assertEqual(login('2001:db8:a:1:ffff::a'), 429)
+        self.assertEqual(login('2001:db8:a:2::1'), 200)
+
+    def test_login_ten_per_minute_plus_five(self):
+        headers = {'X-Forwarded-For': '192.0.2.77'}
+
+        def login():
+            return fetch('/Users/AuthenticateByName', method='POST', **headers)[0]
+
+        # Real nginx clock. Space ten arrivals over ~55 s, then use the five extra slots.
+        for i in range(10):
+            if i:
+                time.sleep(6.1)
+            self.assertEqual(login(), 200, i + 1)
+        for i in range(5):
+            self.assertEqual(login(), 200, i + 11)
+        self.assertEqual(login(), 429)
+        self.assertEqual(login(), 429)
+
     def test_login_and_revocation_no_cache(self):
         self.denied(401, auth=None)
         self.denied(401, auth=KEY + 'bad')
