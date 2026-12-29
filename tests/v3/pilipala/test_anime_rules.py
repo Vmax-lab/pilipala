@@ -1,0 +1,609 @@
+"""离线归档回归。路径和候选使用虚构片名，发行映射与答案分别维护。"""
+import csv
+import json
+import re
+import runpy
+from collections import Counter
+from copy import deepcopy
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+rules = runpy.run_path(str(HERE.parents[2] / "plugin/plugins.v3/pilipala/rules.py"))
+File, judge, memory_for = (rules[k] for k in ("File", "judge", "memory_for"))
+
+
+def file(path):
+    return File(path, 123456, "2026-11-01")
+
+
+def tv(number, title, year, counts, aliases=(), genre=16, country="JP"):
+    return dict(kind="episode", media_id=number, title=title, year=year, aliases=list(aliases),
+                genre_ids=[genre], countries=[country],
+                seasons={str(s): {str(e): number * 100000 + 1000 * s + e for e in range(1, count + 1)}
+                         for s, count in enumerate(counts) if count})
+
+
+def movie(number, title, year):
+    return dict(kind="movie", media_id=number, title=title, year=year)
+
+
+A = tv(900001, "云灯环线", 2013, [37, 25, 12, 22, 28], ["Cloud Loop", "雲灯環線"])
+A["season_years"] = {"1": 2013, "2": 2017, "3": 2018, "4": 2020}
+
+
+def run(path, candidates=(A,), memory=(), **evidence):
+    entry = dict(candidates=list(candidates), **evidence)
+    return judge([file(path)], {path: entry}, list(memory))[0]
+
+
+def test_anime_protect():
+    for name in ("S04E29", "S02E12-E13", "S01E00", "12.5", "OVA 01", "II - 03",
+                 "Final Season EP02", "S03 Part 2 - 01", "S02E01 [34]", "S02E03 Special",
+                 "SP01", "S05E01", "番外", "Season 2/云灯环线 S03E01"):
+        row = run(f"云灯环线 {name}.mkv")
+        assert row.action == "hold" and row.reason and not row.dest, row
+    assert run("云灯环线 S00E07 OVA.mkv").season == 0
+    assert run("云灯环线 S03E06 总集篇.mkv").episodes == (6,)
+    assert run("云灯环线 S02E01 - Trailer.mkv").label == "trailers"
+    assert run("云灯环线 S02E01 - CM 15s.mkv").action == "hold"
+
+
+def test_anime_versions():
+    stems = ["1080p.BluRay.x265.FLAC", "1080p.WEB-DL", "v2.1080p.WEB-DL",
+             "2160p.WEB-DL.HDR10", "Director’s Cut [BDRip]", "[简繁日内封][双音轨]"]
+    sources = [file("云灯环线 S02E03 " + stem + ".mkv") for stem in stems]
+    facts = {s.path: {"candidates": [A]} for s in sources}
+    rows = judge(sources, facts, [])
+    assert [r.label for r in rows] == ["BD 1080p", "WEB 1080p", "WEB v2 1080p",
+                                       "WEB HDR10 2160p", "BD 导演版", "内封双音轨"], rows
+    assert rows[0].dest == "云灯环线 (2013) [tmdbid=900001]/Season 02/云灯环线 S02E03 - BD 1080p.mkv"
+    assert judge(sources[::-1], facts, [])[::-1] == rows
+    other = file("云灯环线 S02E03 1080p.WEB-DL.mp4")
+    facts[other.path] = {"candidates": [A]}
+    assert all(r.action == "hold" for r in judge([sources[1], other], facts, []))
+
+
+CATALOG = [
+    A, movie(900005, "斑斓市 第1章", 2008), movie(900006, "镜树传 第2话", 2019),
+    movie(900007, "逐影灯 剧场版 第2章", 2025), movie(900008, "海角环线 The Movie", 2020),
+    tv(900009, "星屿纪", 1998, [0, 13]), tv(900010, "星屿纪", 2025, [0, 13, 12], ["潮汐来信", "青潮篇"]),
+    tv(900011, "星屿纪 外传 潮汐来信", 2025, [0, 12]), tv(900012, "苍灯记", 2022, [0, 36]),
+    tv(900013, "逆风之庭", 2024, [0, 12]), tv(900014, "潮砂录", 2024, [3, 10]),
+    tv(900015, "云堤录", 2022, [0, 120, 24], country="CN"),
+    tv(900016, "赤穹志", 2025, [0, 12, 12], country="CN"),
+    tv(900017, "浮岛游记", 2021, [0, 24], country="CN"),
+    tv(900005, "南窗长街", 2004, [0, 24], genre=18),
+    tv(900018, "远岸事务所", 2019, [0, 12], genre=18),
+    tv(900019, "漫画教室", 2020, [0, 12, 12], genre=18),
+    tv(900020, "海岸线纪录片", 2018, [0, 10, 10], genre=99),
+    tv(900021, "雾灯街", 2021, [0, 12], genre=18),
+    tv(900022, "云堤录 真人版", 2026, [0, 12], genre=18)
+]
+
+
+def scenarios():
+    with (HERE / "anime_cases.tsv").open(encoding="utf-8") as stream:
+        return list(csv.DictReader(stream, delimiter="\t"))
+
+
+def lookup(path, raw_season, raw_episode, catalog):
+    """Simulate complete candidate retrieval, retaining both remakes and the raw MP numbers."""
+    matches = [(len(name), candidate) for candidate in catalog
+               for name in [candidate["title"], *candidate.get("aliases", ())] if name in path]
+    longest = max((length for length, _ in matches), default=0)
+    candidates = [c for length, c in matches if length == longest]
+    if "潮汐来信 -" in path:
+        candidates = [c for c in candidates if "潮汐来信" in c.get("aliases", [])]
+    entry = dict(candidates=candidates)
+    plausible = [c for c in candidates if len(candidates) == 1 or str(c["year"]) in path]
+    if len(plausible) == 1:
+        item = plausible[0]
+        entry["mp"] = dict(kind=item["kind"], media_id=item["media_id"], title=item["title"], year=item["year"],
+                           season=None if raw_season == "-" else int(raw_season),
+                           episodes=[] if raw_episode == "-" else list(map(int, raw_episode.split("-"))))
+    return entry
+
+
+def release_group(item, path):
+    """Independently verified release schedules. No sample IDs or expected answers here."""
+    seasons = item["seasons"]
+
+    def ids(s, start=1, end=None):
+        table = seasons[str(s)]
+        return [table[str(i)] for i in range(start, (end or len(table)) + 1)]
+
+    if item["media_id"] == A["media_id"]:
+        if re.search(r"(?i)ova|oad", path) and not re.search(r"(?i)s00e|\+", path):
+            return [*ids(0, 7, 7), *ids(0, 13, 19)]
+        if "Specials/" in path:
+            return ids(0)
+        if "完结篇" in path or "Final Season SP" in path:
+            return ids(0, 36, 37)
+        if re.search(r"S04E(?:29|30)", path):
+            return ids(4) + ids(0, 36, 37)
+        if re.search(r"Part|后半|下半|クール|Cour", path):
+            if re.search(r"(?:S03|Season 3|第三季)", path):
+                return ids(3, 1 if re.search(r"\bE18|S03E19", path) else 13)
+            if re.search(r"S04|Season 4|第四季|最终季|Final Season", path):
+                return ids(4, 17)
+        if re.search(r"\bIII\b", path):
+            return ids(3)
+        if re.search(r"\b(?:II|Ⅱ)\b", path) or "Track " in path:
+            return ids(2)
+        if re.search(r"(?<!\d)0?(?:2[6-9]|[3-7]\d|8[0-7])(?!\d|[pi])", path) and not re.search(r"S00E|S0E|/S\d+/", path):
+            return ids(1) + ids(2) + ids(3) + ids(4)
+        if re.search(r"Final Season|最终季|完结季", path):
+            return ids(4)
+        # The selected first-season edition is supplied only for these known release formats.
+        if not re.search(r"(?i)S\d|Season|第.+[季期]|1x|OVA(?!\])|OAD|(?<![a-z])SP|特别|完结|总集|Recap|Part", path):
+            return ids(1)
+    if item["title"] in ("云堤录", "赤穹志") and not re.search(r"第二季|Season 02", path):
+        return ids(1)
+    if item["title"] == "苍灯记":
+        return ids(1, 25) if "III" in path else ids(1, 13, 24)
+    if "新篇" in path:
+        return ids(1, 13)
+    if "青潮篇" in path:
+        return ids(2)
+    return []
+
+
+def confirmed(path, entry):
+    if len(entry["candidates"]) != 1:
+        return entry
+    item, = entry["candidates"]
+    if item["kind"] != "episode":
+        return entry
+    schedule = release_group(item, path)
+    if not schedule:
+        return entry
+    table = {str(i): [n] for i, n in enumerate(schedule, 1)}
+    group = dict(id="release", season=1)
+    if "完结篇" in path:
+        group["position"] = 1 if "前篇" in path else 2
+    return dict(entry, group=group, candidates=[dict(item, groups={"release": {"1": table}})])
+
+
+def prior_rules(catalog):
+    previous = [
+        ("云灯环线 第12.5话 总集篇.mkv", 1),
+        ("云灯环线 - 12.5 [Recap][1080P].mkv", 1),
+        ("潮砂录 第0集 序章.mkv", 3),
+    ]
+    result = []
+    for path, episode in previous:
+        entry = lookup(path, "-", "-", catalog)
+        item, = entry["candidates"]
+        entry["correction"] = dict(kind="episode", media_id=item["media_id"], season=0, episodes=[episode])
+        facts = {path: entry}
+        verdict, = judge([file(path)], facts, [])
+        rule = memory_for(file(path), facts, verdict)
+        assert rule, verdict
+        result.append(rule)
+    return json.loads(json.dumps(result))
+
+
+def replay(rows, verified, catalog=CATALOG):
+    memory = prior_rules(catalog) if verified else []
+    outputs = {}
+    for row in rows:
+        path = row["path"]
+        entry = lookup(path, row["raw_season"], row["raw_episode"], catalog)
+        if verified:
+            entry = confirmed(path, entry)
+        verdict, = judge([file(path)], {path: entry}, memory)
+        outputs[row["id"]] = verdict
+    return outputs
+
+
+def correct(row, result):
+    route = row["route"]
+    if route in {"jp", "cn", "special", "tv"}:
+        root = "series" if route == "tv" else "anime"
+        return (result.action == "episode" and result.root == root and result.season == int(row["season"])
+                and result.episodes == tuple(map(int, row["episode"].split("-"))))
+    if route == "film":
+        return result.action == "movie" and result.root == "movie"
+    if route == "extra":
+        return result.action == "extra" and f"/{result.label}/" in result.dest
+    if route == "ignore" and re.search(r"S\d+E\d+", row["path"]) and row["path"].endswith((".mkv", ".mp4")):
+        return result.action == "hold" and not result.dest  # Episode plus ad/sample needs review.
+    return result.action == ("hold" if route == "review" else "ignore") and not result.dest
+
+
+def test_anime_corpus():
+    rows = scenarios()
+    before = deepcopy(CATALOG)
+    assert len(rows) == len({r["path"] for r in rows}) == 248
+    for verified in (False, True):
+        actual = replay(rows, verified)
+        assert replay(rows[::-1], verified) == actual
+        mistakes = []
+        for row in rows:
+            result = actual[row["id"]]
+            assert result.path == row["path"]
+            if not correct(row, result):
+                if verified or result.action != "hold" or row["family"] == "普通剧":
+                    mistakes.append((row["id"], result))
+        assert not mistakes, mistakes
+        if verified:
+            assert Counter(r.action for r in actual.values()) == {
+                "episode": 179, "movie": 12, "extra": 12, "hold": 25, "ignore": 20}
+        else:
+            for n in (56, 70, 117, 124, 133, 136, 137, 170, 171, 175):
+                assert actual[f"B{n:03d}"].action == "hold"
+            assert sum(r.action == "episode" for r in actual.values()) >= 75
+            assert all(actual[r["id"]].action == "hold" for r in rows if r["family"] == "字幕组")
+    assert CATALOG == before
+
+
+def test_anime_late_version():
+    path = "云灯环线 S02E03 1080p.BluRay.mkv"
+    late = run(path, late_version=True)
+    assert (late.action, late.media_id, late.season, late.episodes) == ("hold", 900001, 2, (3,))
+    assert not late.dest and late.reason == "这一集已经有了，另一个版本等你决定"
+    choice = dict(kind="episode", media_id=900001, season=2, episodes=[3], accept_version=True)
+    accepted = run(path, late_version=True, correction=choice)
+    assert accepted.action == "episode"
+    facts = {path: dict(candidates=[A], late_version=True, correction=choice)}
+    assert memory_for(file(path), facts, accepted) is None
+    film = CATALOG[1]
+    f = run("斑斓市 第1章 (2008).mkv", [film], mp=film, late_version=True)
+    assert f.action == "hold" and f.kind == "movie" and not f.dest
+
+
+def test_anime_memory():
+    path = "发行/星组/[星组] 云灯环线 S2 - 26 [WEB].mkv"
+    third = path.replace("26", "28")
+    choice = dict(kind="episode", media_id=A["media_id"], season=2, episodes=[1])
+    entry = dict(candidates=[A], correction=choice)
+    facts = {path: entry}
+    start, = judge([file(path)], facts, [])
+    ids = A["seasons"]["2"]
+    mapping = {str(25 + int(n)): [value] for n, value in ids.items()}
+    rule = json.loads(json.dumps(memory_for(file(path), facts, start, mapping)))
+    assert run(path, memory=[rule]) == start
+    assert run(third, memory=[rule]).episodes == (3,)
+    assert run(third, memory=[memory_for(file(path), facts, start)]).action == "hold"
+    for other in (path.replace("26", "38"), third.replace("星组", "雪组"), third.replace("发行/", ""),
+                  third.replace("WEB", "BD"), third.replace("云灯环线", "Cloud Loop"),
+                  third.replace("S2", "S3"), third.replace(".mkv", ".mp4")):
+        assert run(other, memory=[rule]).action == "hold", other
+    for change in (dict(year=2021), dict(media_id=88888)):
+        assert run(path, [dict(A, **change)], memory=[rule]).action == "hold"
+    assert run(third.replace("28", "03"), memory=[rule]).episodes == (3,)
+    changed = deepcopy(A)
+    changed["seasons"]["2"]["3"] = 123
+    assert run(third, [changed], memory=[rule]).action == "hold"
+    different = deepcopy(rule)
+    different["mapping"]["28"] = rule["mapping"]["29"]
+    assert run(third, memory=[different, rule]).action == "hold"
+    assert run(third, memory=[different, rule], correction=choice).episodes == (1,)
+    assert memory_for(file(path), facts, start, {"26": [ids["3"]]}) is None
+
+
+def test_anime_original_episode_ids():
+    group = dict(id="g", season=7)
+    path = "云灯环线 OVA 01.mkv"
+    special = A["seasons"]["0"]
+
+    def grouped(*ids, combined=False, memory=()):
+        item = dict(A, groups={"g": {"7": {"1": list(ids)}}})
+        return run(path, [item], group=dict(group, combined=combined), memory=memory)
+
+    assert grouped(special["7"]).episodes == (7,)
+    assert grouped(special["7"], special["13"], combined=True).action == "hold"
+    assert grouped(special["13"], special["14"]).action == "hold"
+    assert grouped(special["13"], special["14"], combined=True).episodes == (13, 14)
+    assert grouped(special["13"], A["seasons"]["1"]["14"], combined=True).action == "hold"
+    for malformed in ((), (None,), (12345,), (special["7"], special["7"])):
+        assert grouped(*malformed).action == "hold"
+    assert run(path, group=group).action == "hold"
+    assert run("云灯环线 S02E01.mkv", [dict(A, genre_ids=[])]).action == "hold"
+    assert run("云灯环线 S02E01.mkv", [dict(A, seasons={})]).action == "hold"
+
+
+def test_anime_identity():
+    normal = "云灯环线 S02E01.mkv"
+    wrong = dict(A, media_id=888888, year=2019)
+    for candidates, path in (([A, wrong], normal), ([A], "云灯环线 (1990) S02E01.mkv"),
+                             ([A], "其他剧 [tmdbid=900001] S02E01.mkv"),
+                             ([A], "云灯环线 [tmdbid=800000] S02E01.mkv"),
+                             ([dict(A, existing_roots=["series", "anime"])], normal)):
+        assert run(path, candidates).action == "hold"
+    assert run("云灯环线 (2019) S02E01.mkv", [A, wrong]).media_id == 888888
+    assert run(normal, mp=wrong).action == "hold"
+    assert run(normal, error="incomplete").action == "hold"
+    old = dict(A, existing_roots=["series"], existing_dir="旧名 (2013) [tmdbid=900001]")
+    row = run(normal, [old])
+    assert row.root == "series" and row.dest == "旧名 (2013) [tmdbid=900001]/Season 2/云灯环线 - " + normal
+    assert run("云灯环线 OVA 01.mkv", correction=dict(kind="episode", media_id=900001,
+                                                   season=0, episodes=[99])).action == "hold"
+    for change in (dict(season=True), dict(episodes=[0]), dict(episodes=[1, 2, 3]), dict(media_id=900099)):
+        choice = dict(kind="episode", media_id=900001, season=0, episodes=[1])
+        choice.update(change)
+        assert run(normal, correction=choice).action == "hold"
+
+
+def test_anime_paths():
+    name = "云灯环线 S01E01.mkv"
+    for prefix in ("./", "/", "../", "包//", ".hide/", "包/../", "包\\", "包%2f/", "包?/",
+                   "＼/", "／/", "包\u202e/", "包\x00/", "a" * 300 + "/"):
+        assert run(prefix + name).action == "hold"
+    assert run(name, [dict(A, title="../恶意", aliases=["云灯环线"])]).action == "hold"
+    assert run(name, [dict(A, existing_roots=["series"], existing_dir="../恶意")]).action == "hold"
+    for path in ("云灯环线 1920x1080.mkv", "云灯环线 10bit AAC 5.1.mkv", "云灯环线 2020.mkv",
+                 "云灯环线 S01E01-E02-E03.mkv", "云灯环线 S01E01E03.mkv",
+                 "云灯环线 S01E01E02E03.mkv", "云灯环线 S01E01-03.mkv"):
+        assert run(path).action == "hold", path
+    paths = [file("云灯环线 S01E01-E02 BD.mkv"), file("云灯环线 S01E02 WEB.mkv")]
+    assert all(v.action == "hold" for v in judge(paths, {p.path: {"candidates": [A]} for p in paths}, []))
+
+
+def test_release_boundaries():
+    # R1. A marker may itself carry a release revision. Names take precedence over markers.
+    for mark in ("NCEDv2", "[NCOPv2]", "[CMv2]", "[TVCM]", "預告", "予告編", "幕後", "先导片",
+                 "MV", "PVv2", "SPOT", "主题曲", "15sCM", "NC-OP", "Creditless Ending"):
+        v = run(f"云灯环线 S01E01 {mark}.mkv")
+        assert v.action in {"ignore", "hold", "extra"}, (mark, v)
+    for title in ("CM Girl", "CMYK", "OPERA", "Space Station", "Trailer Park", "Sample Days"):
+        assert run(f"{title} S01E01v2.mkv", [dict(A, title=title)]).label == "v2", title
+    mp = dict(kind="episode", media_id=A["media_id"], season=1, episodes=[1])
+    group = dict(id="g", season=0)
+    # R2 and R4. A directory alone cannot select a release mapping.
+    for token, season, episode in (("S03_Part2_01", 3, 11), ("/Season 03/Part2_01", 3, 11),
+                                   ("S03E01 後半", 3, 11), ("/Season 00/OVA01", 0, 7),
+                                   ("/Season 00/SP01", 0, 7), ("/Season 00/OAD01", 0, 7)):
+        path = "云灯环线" + ("" if token.startswith("/") else " ") + token + ".mkv"
+        original = A["seasons"][str(season)][str(episode)]
+        candidate = dict(A, groups={"g": {"0": {"1": [original]}}})
+        assert run(path, [candidate], mp=mp).action == "hold", path
+        v = run(path, [candidate], mp=mp, group=group)
+        assert (v.season, v.episodes) == (season, (episode,)), v
+    assert run("云灯环线/Season 00/07.mkv").episodes == (7,)
+    # R3. Do not harvest a single bare number from an incomplete or ambiguous range.
+    for suffix in ("S01E01a", "S01E01b", "S01E01-12合集", "S01E01 第2部", "S01E01 Part_2",
+                   "S01E01 (下)", "S01E01 [上]", "S01E01 先行版", "前篇 01", "特别节目 01"):
+        assert run(f"云灯环线 {suffix}.mkv", mp=mp).action == "hold", suffix
+    for subpath in ("Season 01/01-12合集", "Season 01/第01集(下)", "另一部 S01E01",
+                    "S01-S04/01", "S01-S04 Complete/01", "S02-S03/S01/01"):
+        assert run(f"云灯环线/{subpath}.mkv", mp=mp).action == "hold", subpath
+    for name in ("云灯环线S01E03", "云灯环线第一季第3话", "云灯环线/第一季/第3話"):
+        assert run(name + ".mkv").episodes == (3,), name
+    # R5. An explicit second number must agree with the default episode ID, even on recaps.
+    table = {"1": [A["seasons"]["1"]["1"]], "26": [A["seasons"]["2"]["1"]], "27": [A["seasons"]["2"]["2"]]}
+    candidate = dict(A, groups={"g": {"0": table}})
+    for number in (26, 27):
+        v = run(f"云灯环线 S02E01 [{number}] 总集篇.mkv", [candidate], group=group)
+        if number == 26:
+            assert (v.season, v.episodes) == (2, (1,))
+        else:
+            assert v.action == "hold"
+
+
+def blind_cases():
+    # Additional catalogs have no MP guess. The reference is independent of the candidate data.
+    post = tv(777001, "星河邮局", 2021, [3, 24, 12], ["Hoshikawa Post Office", "星川郵便局"])
+    post["season_years"] = {"1": 2021, "2": 2023}
+    remake = tv(777009, post["title"], 2005, [0, 26], post["aliases"])
+    film = movie(555002, "星河邮局 剧场版 最后的信", 2024)
+    live = tv(777003, "夜间账本", 2009, [0, 10], genre=18)
+    menu = tv(888001, "Sample Menu!", 2026, [2, 12], ["样片菜单", "サンプルメニュー"])
+    radio = tv(888002, "放学后电台", 2026, [2, 13], ["Houkago Radio"])
+    # Blind set 1. Several catalogs, with an explicit season or none at all.
+    for path, group, expect in (
+        ("[A组] 星河邮局 第二季 - 05 [1080p].mkv", [post], "2:5"),
+        ("[A组] 星河邮局 S02E05v2 [WebRip 1080p].mkv", [post], "2:5"),
+        ("[Lilith-Raws] Hoshikawa Post Office - 07 [Baha][WEB-DL][1080p][AVC AAC][CHT][MP4].mp4", [post], "hold"),
+        ("[A组] 星河邮局 - 29 [1080p].mkv", [post], "hold"),
+        ("[A组] 星河邮局 第二季 - 29 [1080p].mkv", [post], "hold"),
+        ("[A组] 星河邮局 OVA 01 [BD 1080p].mkv", [post], "hold"),
+        ("星河邮局 S00E02 OVA.mkv", [post], "0:2"),
+        ("星河邮局 第12.5话 总集篇.mkv", [post], "hold"),
+        ("[A组] 星河邮局 NCOP01 [BD].mkv", [post], "featurettes"),
+        ("[A组] 星河邮局 [CM Collection 01].mkv", [post], "ignore"),
+        ("星河邮局 第3話 PVを撮る [1080p].mkv", [post], "hold"),
+        ("[A组] 星河邮局 S01E13 [720p].mkv", [post, remake], "hold"),
+        ("[A组] 星河邮局 (2005) S01E13 [720p].mkv", [post, remake], "1:13"),
+        ("星河邮局 剧场版 最后的信 (2024) 1080p.mkv", [post, film], "movie"),
+        ("夜间账本 S01E04 1080p.mkv", [live], "1:4"),
+        ("星河邮局 S02E13.mkv", [post], "hold"),
+        ("星河邮局/Season 2/03.mkv", [post], "2:3"),
+        ("[A组] 星河邮局 第二季 [Fin] [12][END][1080p].mkv", [post], "2:12"),
+        ("星河邮局 2021 1080p 10bit 5.1 08.mkv", [post], "hold"),
+        ("../逃逸/星河邮局 S01E01.mkv", [post], "hold"),
+    ):
+        yield "blind1", path, group, expect
+    # Blind set 2. An episode title can contain a word that also names a bonus directory.
+    for path, item, expect in (
+        ("[SubGroup] Houkago Radio - 07 (1080p) [ABCD1234].mkv", radio, "1:7"),
+        ("[喵萌奶茶] 放学后电台 [07][1080p][简日双语].mp4", radio, "1:7"),
+        ("放学后电台 第5話 CM騒動.mkv", radio, "1:5"),
+        ("放学后电台 第08集 访谈节目开始了.mkv", radio, "1:8"),
+        ("放学后电台 S01E09 The Interview.mkv", radio, "1:9"),
+        ("放学后电台 S01E10 The Trailer Park.mkv", radio, "1:10"),
+        ("放学后电台 S01E11 Menu.mkv", radio, "1:11"),
+        ("放学后电台 第2話 予告状.mkv", radio, "1:2"),
+        ("放学后电台 第6話 特典はいりません.mkv", radio, "1:6"),
+        ("放学后电台 S01E04 OPを作ろう.mkv", radio, "1:4"),
+        ("放学后电台 S01E04 番外地.mkv", radio, "1:4"),
+        ("放学后电台 S01E04 Part 2.mkv", radio, "hold"),
+        ("放学后电台 S01E12 [NCOP].mkv", radio, "featurettes"),
+        ("放学后电台 PV2.mp4", radio, "trailers"),
+        ("放学后电台 予告.mp4", radio, "trailers"),
+        ("Sample Menu! - 03 [1080p].mkv", menu, "1:3"),
+        ("Sample Menu! S01E03.mkv", menu, "1:3"),
+        ("放学后电台 [13END][1080p].mkv", radio, "1:13"),
+        ("放学后电台 [01-13 Fin]/[03].mkv", radio, "1:3"),
+        ("放学后电台 - 7.5.mkv", radio, "hold"),
+        ("放学后电台 - 00.mkv", radio, "hold"),
+        ("放学后电台 [2026][04][1080p].mkv", radio, "1:4"),
+        ("放学后电台 1080p 04.mkv", radio, "1:4"),
+        ("放学后电台 S01E03-E04.mkv", radio, "1:3-4"),
+        ("放学后电台 03&04.mkv", radio, "hold"),
+    ):
+        yield "blind2", path, [item], expect
+    # Paired variants. Exactly the same release number, with one or two regular seasons.
+    for suffix, e in (("[12 Fin]", 12), ("[12v2]", 12), ("[13end]", 13), ("第十话", 10),
+                      ("[01-13 Fin]/[03]", 3), ("[06][Baha][1080p]", 6), ("[８][720P]", 8),
+                      (" - 07 [AABB0011]", 7), ("EP09", 9), ("- 03v2 [WEB]", 3),
+                      ("[11 END][简繁]", 11), ("[HD][01]", 1)):
+        for candidate in (radio, post):
+            path = f'[朝阳组] {candidate["title"]} {suffix}.mkv'
+            yield "numbers", path, [candidate], f"1:{e}" if candidate is radio else "hold"
+    for title in ("Sample of Love", "The Bonus Room", "CMのあと", "The Second Interview",
+                  "明天的预告片", "无字幕片头之谜", "NCOPを歌う", "この番外地", "菜单之争",
+                  "The Movie Trailer", "PV拍摄计划", "Behind the Scenes of Life"):
+        yield "titles", f"放学后电台 S01E05 {title}.mkv", [radio], "1:5"
+    for tag, expect in (("[PV]", "trailers"), ("NCOP2", "featurettes"), ("[NCED]", "featurettes"),
+                        ("- Trailer", "trailers"), ("[Sample]", "hold"), ("CM03", "hold"),
+                        ("[MENU]", "hold"), ("[Interview]", "interviews"), ("[TVCM]", "hold"),
+                        ("- 幕后制作", "behind the scenes"), ("[CMv2]", "hold"), ("[花絮]", "extras")):
+        yield "markers", f"放学后电台 S01E05 {tag}.mkv", [radio], expect
+
+
+def outcome(v):
+    if v.action == "episode":
+        return str(v.season) + ":" + "-".join(map(str, v.episodes))
+    return v.label if v.action == "extra" else v.action
+
+
+def test_anime_blind():
+    cases = list(blind_cases())
+    assert len(cases) == 93
+    for group, path, candidates, expected in cases:
+        result = run(path, candidates)
+        assert outcome(result) == expected, (group, path, expected, result)
+        if result.dest:
+            item = candidates[-1]
+            assert result.media_id == item["media_id"]
+            root = "movie" if item["kind"] == "movie" else "anime" if 16 in item["genre_ids"] else "series"
+            assert result.root == root
+    post = cases[0][2][0]
+    files = [file("星河邮局 S01E01 " + suffix) for suffix in
+             ("[BD 1080p].mkv", "[WEB-DL 1080p].mkv", "[WEB-DL 1080p].mp4")]
+    rows = judge(files, {f.path: {"candidates": [post]} for f in files}, [])
+    assert [v.action for v in rows] == ["episode", "hold", "hold"]
+
+
+def test_complete_intervals():
+    # A suffix invalidating the right endpoint must not expose only the left one.
+    for sep in ("-", "~", "～", "—", "至", "到", "–", "〜", " - ", "_", "+", "&", "、", " | "):
+        for suffix in ("全", "全集", "完", "END", "fin", "合辑", "集", "卷", "话", "部", "版", "任选"):
+            for left in ("1", "01"):
+                path = f"云灯环线/Season 01/{left}{sep}12{suffix}.mkv"
+                v = run(path, mp=dict(A, season=1, episodes=[1]))
+                assert v.action == "hold" and not v.dest, v
+    for name in ("S01E01-12全集", "S01E01～12全", "S01E01-E12END", "S01E01 ~ E12全",
+                 "01-02全", "S01E01至02", "01〜02全", "S01E01-E02a", "S01E01-E02-E03", "S01E01 . . 12全集", "S01E01_12全集", "S01E01&12全集"):
+        assert run(f"云灯环线/Season 01/{name}.mkv").action == "hold", name
+    for name, expected in (("01-02", (1, 2)), ("S01E01-E02", (1, 2)), ("S01E01v2", (1,)),
+                           ("01-1080p", (1,)), ("S01E01-2160p", (1,)), ("S01E01 1920x1080", (1,))):
+        got = run(f"云灯环线/Season 01/{name}.mkv")
+        assert got.episodes == expected, got
+
+
+def third_blind_cases():
+    a = tv(1, "雾港侦探社", 2026, [3, 24], ["Mist Harbor Detectives", "霧港偵探社", "Kirikou Tanteisha"])
+    b = tv(2, "86号公路", 2024, [0, 12, 12], ["Route 86"], country="CN")
+    c = tv(3, "第七区", 2025, [0, 16], ["District 7", "Seventh Zone"], country="CN")
+    d = tv(4, "OP少女", 2026, [1, 12], ["OP Shoujo"])
+    e = tv(5, "长夜行", 2020, [0, 120], ["Long Night"], country="CN")
+    return [
+        ("[ANi] 雾港侦探社 - 05 [1080P][Baha][WEB-DL][AAC AVC][CHT].mp4", a, "1:5"),
+        ("[Sakurato] Mist Harbor Detectives [05][HEVC-10bit 1080p AAC][CHS&CHT].mkv", a, "1:5"),
+        ("[Nekomoe kissaten][Mist Harbor Detectives][05][1080p][JPSC].mp4", a, "1:5"),
+        ("[DBD-Raws][雾港侦探社][05][1080P][BDRip][HEVC-10bit][FLACx2].mkv", a, "1:5"),
+        ("[VCB-Studio] Mist Harbor Detectives [05][Ma10p_1080p][x265_flac_aac].mkv", a, "1:5"),
+        ("[VCB-Studio] Mist Harbor Detectives [NCED_EP05][Ma10p_1080p].mkv", a, "featurettes"),
+        ("[VCB-Studio] Mist Harbor Detectives [Menu01][Ma10p_1080p].mkv", a, "ignore"),
+        ("[VCB-Studio] Mist Harbor Detectives [SP02][Ma10p_1080p].mkv", a, "hold"),
+        ("[VCB-Studio] Mist Harbor Detectives [IV01][1080p].mkv", a, "hold"),
+        ("Mist.Harbor.Detectives.S01E05.1080p.CR.WEB-DL.DUAL.AAC2.0.H.264-VARYG.mkv", a, "1:5"),
+        ("Mist.Harbor.Detectives.E05.WEB-DL.4K.H265.AAC-HHWEB.mp4", a, "1:5"),
+        ("雾港侦探社.第05集.4K.mp4", a, "1:5"),
+        ("雾港侦探社 05.mp4", a, "1:5"),
+        ("雾港侦探社_05_1080p.mp4", a, "1:5"),
+        ("雾港侦探社/05.mp4", a, "1:5"),
+        ("雾港侦探社/第五话.mp4", a, "1:5"),
+        ("雾港侦探社 全24集/雾港侦探社 05.mp4", a, "1:5"),
+        ("雾港侦探社 05 (1).mp4", a, "hold"),
+        ("雾港侦探社 05 1920x1080.mp4", a, "1:5"),
+        ("雾港侦探社 05 23.976fps.mp4", a, "1:5"),
+        ("雾港侦探社 25.mkv", a, "hold"),
+        ("雾港侦探社 05 重制版.mkv", a, "1:5"),
+        ("86号公路 S02E03.mp4", b, "2:3"),
+        ("86号公路 第二季 03 4K.mp4", b, "2:3"),
+        ("86号公路 - 03.mp4", b, "hold"),
+        ("Route.86.S01E12.mkv", b, "1:12"),
+        ("86号公路 2 - 03.mkv", b, "hold"),
+        ("86号公路II 03.mkv", b, "hold"),
+        ("第七区 07.mp4", c, "1:7"),
+        ("第七区 第07集.mp4", c, "1:7"),
+        ("District 7 - 12 [1080p].mkv", c, "1:12"),
+        ("District.7.S01E12.mkv", c, "1:12"),
+        ("第七区 12.mp4", c, "1:12"),
+        ("OP少女 - 03 [1080p].mkv", d, "1:3"),
+        ("[X] OP少女 [NCOP].mkv", d, "featurettes"),
+        ("OP少女 SP.mkv", d, "hold"),
+        ("长夜行 108.mp4", e, "1:108"),
+        ("长夜行 第108话 4K HDR.mp4", e, "1:108"),
+        ("长夜行 1080p 108.mp4", e, "1:108"),
+        ("长夜行 108-109.mp4", e, "1:108-109"),
+        ("长夜行 720.mp4", e, "hold"),
+    ]
+
+
+def test_marked_numbers_and_frame_rates():
+    cases = third_blind_cases()
+    assert len(cases) == 41
+    for path, item, expect in cases:
+        v = run(path, [item])
+        assert outcome(v) == expect, (path, expect, v)
+    item = cases[0][1]
+    for tag in ("NCOP", "NCED", "OP", "ED", "PV", "CM", "Menu", "IV", "SP"):
+        for suffix in ("_EP05", "EP05", "_05", " 05", "05v2", "_01-12"):
+            path = f"[VCB-Studio] 雾港侦探社 [{tag}{suffix}][Ma10p_1080p].mkv"
+            v = run(path, [item])
+            assert v.action in {"ignore", "extra", "hold"}, v
+            if tag in {"NCOP", "NCED", "OP", "ED", "PV"}:
+                assert v.action == "extra", v
+    for fps in ("23.976fps", "24fps", "59.94fps", "60帧", "30FPS", "29.97 fps", "120幀"):
+        assert run(f"雾港侦探社 05 {fps}.mp4", [item]).episodes == (5,), fps
+        assert run(f"雾港侦探社 {fps}.mp4", [item]).action == "hold"
+    for name in ("PV S01E02", "S01E01 NCEDv2 (1080p)", "S01E01 NCEDv2 10bit", "S01E01 NCEDv2 H.264 AC3",
+                 "S01E01 NCOP_v2_1080p_x264", "S01E01 PV2 (HD)", "S01E01 - Trailer (1080p)",
+                 "S01E01 - Trailer HEVC", "S01E01 [NCOP 1080p]", "S01E01 NCOP01 + NCED01", "CM S01E01",
+                 "[PV 1080p] S01E01", "S01E01 (NCOP)", "S01E01 - Sample (1min)", "S01E01 OP01&ED01"):
+        assert run(f"雾港侦探社 {name}.mkv", [item]).action in {"hold", "extra"}, name
+
+
+def test_codec_disambiguation():
+    def labels(*tags):
+        files = [file(f"云灯环线 S01E01 {tag}.mkv") for tag in tags]
+        facts = {f.path: {"candidates": [A]} for f in files}
+        result = judge(files, facts, [])
+        assert result == judge(files[::-1], facts, [])[::-1]
+        return result
+
+    for left, right in (("BD H264", "BD H.264"), ("WEB x264", "WEB avc"), ("WEB x265", "WEB H.265"),
+                        ("WEB x265", "WEB hevc"), ("BD FLAC AVC", "BD H.264 FLAC")):
+        assert all(r.action == "hold" for r in labels(left, right))
+    for pair in (("x264", "x265"), ("BD x265", "BD x264"), ("WEB FLAC", "WEB AAC")):
+        one, two = labels(*pair)
+        assert one.dest and two.dest and one.label != two.label
+        assert " - " in one.dest and " - " in two.dest
+
+
+def test_bonus_folders_and_technical_tags():
+    for mark in ("NCED01", "NCEDv2", "CM", "Sample", "PV01", "预告片", "PV", "NCOP_EP05"):
+        for tech in ("1080p.BluRay.H264", "1080p.WEB-DL.x265", "WEB-DL.1080p.AAC2.0.H264",
+                     "WEB.1080p.H.265.AAC5.1", "720p.DTS5.1", "1080p.Crunchyroll.AV1"):
+            v = run(f"云灯环线 S01E03.{mark}.{tech}.mkv", mp=dict(A, season=1, episodes=[3]))
+            assert v.action in {"extra", "hold"} and not v.episodes, (mark, tech, v)
+    for directory in ("特典映像", "BD特典", "NCOP&NCED", "NCOP+NCED", "BluRay 特典", "映像特典"):
+        v = run(f"云灯环线/Season 01/{directory}/01.mkv")
+        assert v.action in {"extra", "hold"} and not v.episodes, v
+    for name in ("全集", "01_12全集", "S01E01_12全集", "01+12全集", "01&12全集", "01.12全集"):
+        assert run(f"云灯环线/Season 01/{name}.mkv").action == "hold"
+    assert run("云灯环线 第一季 全集/01.mkv").episodes == (1,)
