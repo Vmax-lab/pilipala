@@ -2,6 +2,8 @@
 
 给自有或获授权的家庭媒体库用的播放网关和本地入库工具。使用原版 Jellyfin 与 OpenList，网关每次播放都检查当前用户和条目。项目不含媒体、账号和站点配置。
 
+> 还在试用阶段，接口和配置可能会变。
+
 ```mermaid
 flowchart LR
     A[播放器] --> B[nginx + njs]
@@ -60,10 +62,15 @@ docker run -d --name pilipala-test --network host \
 
 使用官方 MoviePilot v3.4.0 的目录监控、整理和移动，按[入库手册](plugin/README.md)配置专用 OpenList 用户、屏蔽词、本地插件和仅供入库的 Jellyfin 密钥。新目录先按手册做一次手动对账，核对测试电影、剧集、迟到字幕与图文。新增内容按整理事件处理，每日 03:20 补漏。升级先复验[接口清单](plugin/README.md#升级时核对)。撤回时停用新目录监控和插件，保留整理历史，逐个核对云盘已移动的文件，播放器切回旧库。
 
+## 从 Emby 迁移观看记录
+
+用[导入工具](tools/README.md)按账号和片库路径预览，再写入观看记录与收藏。
+
 ## 离线验收
 
 ```sh
 python3.12 -ISB tests/test_playback.py -v
+python3.12 -ISB tests/test_history.py -v
 sh tests/nginx.sh
 sh tests/plugin.sh
 sh tests/upgrade.sh

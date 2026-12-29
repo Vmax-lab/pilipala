@@ -14,6 +14,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -ISB tests/test_playback.py -v
+      - run: python -ISB tests/test_history.py -v
       - run: sh tests/nginx.sh
       - run: sh tests/plugin.sh
       - run: sh tests/upgrade.sh
