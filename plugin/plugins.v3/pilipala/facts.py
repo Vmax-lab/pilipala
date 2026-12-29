@@ -130,14 +130,24 @@ def _complete(api, kind, identity, lookup):
     basic, rows = lookup(api, kind, identity)
     media = dict(basic)
     if kind == 'episode':
-        seasons, years, details = {}, {}, {}
+        seasons, years, details, names = {}, {}, {}, {}
         for season in rows:
             number = season['season_number']
             _check(type(number) is int and number >= 0 and str(number) not in seasons)
             if not season['episode_count']:
+                if season.get('name'):
+                    names[str(number)] = season['name']
                 continue
             row = api.season_obj.details(tv_id=identity, season_num=number)
             _check(row['season_number'] == number and len(row['episodes']) == season['episode_count'])
+            # Season.details already includes translations. Keep the official season index unchanged.
+            labels = [row.get('name'), season.get('name')]
+            labels.extend((t.get('data') or {}).get('name')
+                          for t in (row.get('translations') or {}).get('translations', [])
+                          if t.get('iso_639_1') == 'en')
+            labels = list(dict.fromkeys(s.strip() for s in labels if isinstance(s, str) and s.strip()))
+            if labels:
+                names[str(number)] = labels[0] if len(labels) == 1 else labels
             years[str(number)] = _year(row.get('air_date') or season.get('air_date'))
             episodes = seasons[str(number)] = {}
             summaries = details[str(number)] = {}
@@ -147,7 +157,7 @@ def _complete(api, kind, identity, lookup):
                        episode.get('show_id', identity) == identity and int(episode['id']) > 0)
                 episodes[key] = int(episode['id'])
                 summaries[key] = dict(title=episode.get('name'), date=episode.get('air_date'))
-        media.update(seasons=seasons, season_years=years, episode_details=details)
+        media.update(seasons=seasons, season_names=names, season_years=years, episode_details=details)
     return media
 
 

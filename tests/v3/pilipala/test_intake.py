@@ -277,6 +277,25 @@ def test_facts_preserve_original_ids_and_page_failure():
         assert facts.gather([File('Another OVA 01.mkv', 1, '1')])['Another OVA 01.mkv']['error']
 
 
+def test_facts_season_names_reuse_current_and_english_without_extra_requests():
+    from unittest.mock import call
+
+    api = Mock()
+    summaries = [dict(season_number=1, episode_count=1), dict(season_number=2, episode_count=1, name='第二季'),
+                 dict(season_number=3, episode_count=1, name='远行篇'), dict(season_number=4, episode_count=1)]
+    rows = {n: dict(season_number=n, episodes=[dict(season_number=n, episode_number=2, id=n*100+2)])
+            for n in range(1, 5)}
+    rows[3].update(name='远行篇', translations={'translations': [
+        dict(iso_639_1='en', data={'name': ''}), dict(iso_639_1='fr', data={'name': 'Autre'})]})
+    rows[4].update(name='第 3 季', translations={'translations': [
+        dict(iso_639_1='en', data={'name': 'Season 3'}), dict(iso_639_1='en', data={'name': 'Season 3'})]})
+    api.season_obj.details.side_effect = lambda tv_id, season_num: rows[season_num]
+    candidate = facts._complete(api, 'episode', 91, lambda *_: (dict(kind='episode'), summaries))
+    assert candidate['season_names'] == {'2': '第二季', '3': '远行篇', '4': ['第 3 季', 'Season 3']}
+    assert candidate['seasons']['3']['2'] == 302 and candidate['seasons']['4']['2'] == 402
+    assert api.mock_calls == [call.season_obj.details(tv_id=91, season_num=n) for n in range(1, 5)]
+
+
 def test_intake_late_version_needs_separate_confirmation():
     for accept in (False, True):
         with fixture() as (app, cloud):
