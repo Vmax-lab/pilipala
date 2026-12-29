@@ -578,6 +578,38 @@ class Gateway(unittest.TestCase):
                          {'MediaSources': [], 'ErrorCode': 'NoCompatibleStream'})
         self.assertFalse(any('/PlaybackInfo' in url or port == 5244 for port, url, _ in CALLS))
 
+    def test_episode_mixed_sources_refresh_and_select_only_the_requested_version(self):
+        sources = [dict(self.source, Id=str(i), Path=LIBRARY + 'episode/' + label + '.mkv',
+                        MediaStreams=[{'Type': 'Video'}] if i == 0 else [])
+                   for i, label in enumerate(('BD', 'WEB', 'WEB v2', '4K'))]
+        self.jf.item['MediaSources'] = sources
+        # Native GET in 12.4 returns the whole episode, even with MediaSourceId.
+        self.jf.cold = {'MediaSources': [dict(s, MediaStreams=[{'Type': 'Video', 'Codec': 'h264'}])
+                                        for s in sources] + [dict(self.source, Id='unrelated')]}
+        for args, ids in (('', ['0', '1', '2', '3']), ('?MediaSourceId=2', ['2'])):
+            code, _, raw = fetch(INFO + args)
+            self.assertEqual(code, 200)
+            self.assertNotIn(LIBRARY.encode(), raw)
+            rows = json.loads(raw)['MediaSources']
+            self.assertEqual([s['Id'] for s in rows], ids)
+            self.assertTrue(all(s['MediaStreams'][0].get('Codec') == 'h264' for s in rows))
+        before = len(CALLS)
+        self.assertEqual(fetch(INFO + '?MediaSourceId=0')[0], 200)
+        self.assertEqual(len(CALLS), before + 2)
+        for i, label in enumerate(('BD', 'WEB', 'WEB v2', '4K')):
+            self.assertEqual(fetch(PLAY + '?MediaSourceId=' + str(i), Range='bytes=10-')[0], 302)
+            self.assertEqual(CALLS[-1][1], '/d/lab/media/episode/' + quote(label) + '.mkv')
+        self.jf.cold['MediaSources'] = self.jf.cold['MediaSources'][-1:]
+        self.assertEqual(json.loads(fetch(INFO + '?MediaSourceId=1')[2])['ErrorCode'], 'NoCompatibleStream')
+        self.denied(404)
+        self.denied(404, PLAY + '?MediaSourceId=unrelated')
+
+    def test_episode_duplicate_source_id_is_not_a_selection(self):
+        self.source['MediaStreams'] = [{'Type': 'Video'}]
+        self.jf.item['MediaSources'].append(dict(self.source, Id=ITEM.upper(), Path=LIBRARY + 'two.mp4'))
+        self.assertEqual(json.loads(fetch(INFO + '?MediaSourceId=' + ITEM)[2])['ErrorCode'], 'NoCompatibleStream')
+        self.denied(404, PLAY + '?MediaSourceId=' + ITEM)
+
     def test_playback_info_cold_uses_original_method_query_and_body(self):
         self.jf.item['MediaSources'].append(dict(self.source, Id='b', MediaStreams=[{'Type': 'Video'}]))
         for method in ['GET', 'POST']:

@@ -1,4 +1,4 @@
-"""MoviePilot v3 post-transfer plugin. Only the stock monitor moves real media."""
+"""Publish verified transfers to the local Jellyfin library."""
 import fcntl
 import json
 import os
@@ -16,7 +16,7 @@ from app.chain.media import MediaChain
 from app.modules.filemanager.storages.alist import Alist
 from app.schemas.file import FileItem
 from app.schemas.transfer import TransferInfo
-from app.schemas.types import EventType
+from app.schemas.types import ChainEventType, EventType
 from app.sdk.config import settings
 from app.sdk.events import eventmanager
 from app.sdk.logging import logger
@@ -24,6 +24,7 @@ from app.sdk.media import MetaInfoPath, resolve_media_identity
 from app.sdk.plugin import _PluginBase
 from app.sdk.queries import list_transfer_history
 
+from . import alert, intake
 from .acceptance import verify
 from .files import TRACKS, SUB, base, create, digest, metadata, subtitles
 
@@ -38,23 +39,41 @@ def valid(path):
                                       for p in path.parts)
 
 
+def publication(db, path):
+    from .intake import publication as verified
+    return verified(db, str(path))
+
+
 def episode(stem):
     meta = MetaInfoPath(Path(stem + '.mkv'))
     return re.sub(r'[. _-]+', '.', meta.name or '').casefold(), meta.begin_season, meta.begin_episode
 
 
+RELEASE = re.compile(
+    r'\[|【| - |(?:^|[^a-z])(?:v\d+|repack\d*|web|bd(?:rip)?|bluray|dvd|\d{3,4}p|4k|hdr\d*|[xh]26[45])'
+    r'(?![a-z0-9])', re.I)
+
+
 def target(sub, history):
     """Do not use a weaker match to break a tie between releases."""
     stem = base(sub)
-    hits = {dst for src, dst, _ in history if stem in (src.stem, dst.stem)}
+    hits = {dst for src, dst, _ in history if src.parent == sub.parent and stem == src.stem}
     if not hits:
+        hits = {dst for src, dst, _ in history if stem in (src.stem, dst.stem)}
+    # A version-qualified track needs its original release. Never infer
+    # a revision from an episode number or an unrelated edition.
+    if not hits and not RELEASE.search(stem):
         name, season, number = episode(stem)
         if name and season is not None and number is not None:
             hits = {dst for src, dst, _ in history if (name, season, number) in (episode(src.stem), episode(dst.stem))}
         if name and not hits:
             identity = resolve_media_identity(MediaChain().recognize_media(meta=MetaInfoPath(Path(stem + '.mkv'))))
             if all(identity):
-                hits = {dst for _, dst, key in history if key == identity and episode(dst.stem)[1:] == (season, number)}
+                hits = {dst for _, dst, key in history if key == identity and
+                        episode(dst.stem)[1:] == (season, number)}
+        if len(hits) == 1 and any(re.search(r'v\d+\b', p.stem, re.I)
+                                  for src, dst, _ in history if dst in hits for p in (src, dst)):
+            hits.clear()
     if len(hits) == 1:
         return hits.pop()
     logger.warning("字幕未匹配到唯一版本，保留原件")
@@ -62,9 +81,9 @@ def target(sub, history):
 
 class Pilipala(_PluginBase):
     plugin_name = '本地直放库'
-    plugin_desc = '核对整理落点，在本地生成 STRM、字幕和图文，通知 Jellyfin 并预读新片。'
+    plugin_desc = '预览电影、剧集和番剧，核对整理落点，在本地生成 STRM、字幕和图文，通知 Jellyfin 并预读新片。'
     plugin_icon = 'scraper.svg'
-    plugin_version = '1.1.2'
+    plugin_version = '1.2.0'
     plugin_author = 'pilipala'
     plugin_config_prefix = 'pilipala_'
     supports_storage_instances = True
@@ -78,14 +97,19 @@ class Pilipala(_PluginBase):
         self.state = self.get_data_path()
         self.cfg = json.loads(CONFIG.read_text())
         self.storage = self.cfg['storage']
-        self.inbox, self.movies, self.shows = roots = [Path(self.cfg[k]) for k in ('incoming', 'movies', 'series')]
+        self.inbox = Path(self.cfg['incoming'])
+        self.roots = tuple(Path(self.cfg[k]) for k in ('movies', 'series', 'anime'))
+        self.movies, self.shows, self.anime = self.roots
         self.prefix = os.environ['STRM_PREFIX']
-        if (not all(valid(p) for p in roots) or self.movies.parent != self.shows.parent or
-                self.movies == self.shows or any(p.is_relative_to(self.inbox) or self.inbox.is_relative_to(p)
-                                               for p in roots[1:]) or not self.storage or
+        if (not all(valid(p) and p.name for p in (self.inbox, *self.roots)) or
+                len({p.parent for p in self.roots}) != 1 or len({p.name.casefold() for p in self.roots}) != 3 or
+                any(p.is_relative_to(self.inbox) or self.inbox.is_relative_to(p) or
+                    p.name.casefold() == '_pilipala-check' for p in self.roots) or not self.storage or
                 not re.fullmatch(r'http://127\.0\.0\.1:9003/d/.+/', self.prefix) or not self.cfg['jellyfin_key']):
             raise ValueError('请检查存储、目录、回环前缀与入库密钥')
         with closing(self.database()) as db:
+            db.execute(alert.TABLE)
+            intake.install(db)
             db.execute(TRACKS)
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS work(path TEXT PRIMARY KEY, src TEXT, size INTEGER, due INTEGER,
@@ -104,7 +128,7 @@ class Pilipala(_PluginBase):
 
     def video(self, path):
         return (valid(path) and path.suffix.lower() in set(settings.RMT_MEDIAEXT) - {'.strm'}
-                and (path.is_relative_to(self.movies) or path.is_relative_to(self.shows)))
+                and any(path.is_relative_to(root) for root in self.roots))
 
     @eventmanager.register(EventType.TransferComplete)
     def transferred(self, event):
@@ -124,14 +148,25 @@ class Pilipala(_PluginBase):
             return
         src = FileItem.model_validate(data.get('fileitem') or info.fileitem)
         origin = Path(src.path or '')
-        if src.storage != self.storage or not valid(origin) or not origin.is_relative_to(self.inbox):
+        if src.storage != self.storage or not intake.incoming_name(origin) or not origin.is_relative_to(self.inbox):
             return
         with closing(self.database()) as db:
+            if not intake.receipt(db, src, dest):
+                return
             db.execute("""INSERT INTO work(path,src,size,due,warm) VALUES(?,?,?,?,1)
                           ON CONFLICT(path) DO UPDATE SET src=excluded.src,size=excluded.size,
                           warm=CASE WHEN src IS NULL AND signature IS NULL THEN 1 ELSE warm END,
                           due=coalesce(due,excluded.due),rev=rev+1""",
                        (dest.path, str(origin), src.size or dest.size, int(time()) + 60))
+
+    @eventmanager.register(ChainEventType.TransferRename)
+    def rename(self, event):
+        if self.enabled:
+            intake.rename(self, event.event_data)
+
+    @eventmanager.register(EventType.TransferFailed)
+    def failed(self, event):
+        alert.failed(self, event)
 
     def entries(self, folder):
         if folder not in self.cache:
@@ -156,6 +191,7 @@ class Pilipala(_PluginBase):
     def reconcile(self):
         if self.enabled:
             with closing(self.database()) as db:
+                alert.retry(db)
                 db.executescript('''BEGIN IMMEDIATE;
                     UPDATE work SET warm=1 WHERE warm=2;
                     UPDATE control SET scan=scan+1;
@@ -164,9 +200,9 @@ class Pilipala(_PluginBase):
 
     def scan(self, db):
         established, = db.execute("SELECT established FROM control").fetchone()
-        for root in (self.movies, self.shows):
+        for root in self.roots:
             for path, item in self.walk(root):
-                if self.video(path):
+                if self.video(path) and intake.scannable(db, path, not established and root in (self.movies, self.shows)):
                     db.execute("""INSERT INTO work(path,size,due,warm) VALUES(?,?,0,?)
                                ON CONFLICT(path) DO UPDATE SET due=coalesce(due,0),misses=0""", (str(path), item.size, established))
 
@@ -177,6 +213,10 @@ class Pilipala(_PluginBase):
         result = defaultdict(list)
         if subs:
             history = [(Path(r[0]), Path(r[1]), None) for r in db.execute('SELECT coalesce(src,path),path FROM work')]
+            # Unapproved remote editions still make a subtitle match ambiguous.
+            if full:
+                history.extend((path, path, None) for entries in self.cache.values()
+                               for path, item in entries.items() if item.type == 'file' and self.video(path))
             page = 1
             while True:
                 rows = list_transfer_history({'status': True}, {'page': page, 'count': 200})
@@ -216,7 +256,7 @@ class Pilipala(_PluginBase):
         local = self.local(path)
         # OpenList caches each parent separately, including a newly created season.
         for parent in reversed(path.parents):
-            if parent.is_relative_to(self.movies) or parent.is_relative_to(self.shows):
+            if any(parent.is_relative_to(root) for root in self.roots):
                 self.entries(parent)
         folder = self.entries(path.parent)
         video = folder.get(path)
@@ -228,19 +268,30 @@ class Pilipala(_PluginBase):
             raise FileNotFoundError
         if sum(self.video(p) and p.stem == path.stem for p in folder) != 1:
             raise FileExistsError
+        anime = path.is_relative_to(self.anime)
+        show = None
+        if anime or path.is_relative_to(self.shows):
+            show = local.parent.parent if re.fullmatch(r'(?i)Season[ ._-]*\d+', local.parent.name) else local.parent
+        link = self.strm(path)
+        fact = publication(db, path) if anime else None
+        if anime and (not fact or len(path.relative_to(self.anime).parts) != 3):
+            raise ValueError
         local.parent.mkdir(parents=True, exist_ok=True)
-        create(local, self.strm(path))
+        tracks.extend((p, f) for p, f in folder.items() if p.suffix.lower() in SUB and base(p) == path.stem)
+        if anime:
+            # The first scan must see this version's verified NFO and sidecars.
+            if not metadata(local, show, self.state, link, fact):
+                raise ValueError
+            hashes = subtitles(local, tracks, self.cloud, db)
+        create(local, link)
         # Publication and warming must survive a failed or interrupted scrape.
         if not row['signature']:
             self.jelly('/Library/Media/Updated', {'Updates': [{'Path': str(local), 'UpdateType': 'Created'}]})
             db.execute("UPDATE work SET signature='created' WHERE path=?", (row['path'],))
-        tracks.extend((p, f) for p, f in folder.items() if p.suffix.lower() in SUB and base(p) == path.stem)
-        hashes = subtitles(local, tracks, self.cloud, db)
-        show = None
-        if path.is_relative_to(self.shows):
-            show = local.parent.parent if re.fullmatch(r'(?i)Season[ ._-]*\d+', local.parent.name) else local.parent
-        if not metadata(local, show, self.state):
-            raise ValueError
+        if not anime:
+            hashes = subtitles(local, tracks, self.cloud, db)
+            if not metadata(local, show, self.state):
+                raise ValueError
         stamp = digest(repr((local.stat().st_mtime_ns, hashes, local.with_suffix('.nfo').stat().st_mtime_ns,
                              sorted((f.name, f.stat().st_mtime_ns) for f in (show or local.parent).iterdir()
                                     if not f.is_symlink() and f.stem in ('poster', 'tvshow', local.stem + '-poster')))).encode())
@@ -255,39 +306,80 @@ class Pilipala(_PluginBase):
                              AND (warm_after IS NULL OR warm_after<=?)""", (time(),)).fetchall()
         if not rows:
             return
-        pending = {str(self.local(Path(r['path']))): r for r in rows}
+        pending = {r['path']: r for r in rows}
+        targets = {self.strm(Path(p)).decode(): p for p in pending}
+        local = {str(self.local(Path(p))): p for p in pending}
+
+        def has_video(source):
+            return any(t.get('Type') == 'Video' for t in source.get('MediaStreams', []))
+
+        def unique(sources):
+            return all(len({s.get(field) for s in sources if s.get(field)}) == len(sources)
+                       for field in ('Id', 'Path'))
+
+        def done(job):
+            pending.pop(job, None)
+            db.execute('UPDATE work SET warm=0, warm_after=NULL WHERE path=?', (job,))
+
         start = 0
         while pending:
-            page = self.jelly('/Items?Recursive=true&IncludeItemTypes=Movie,Episode&Fields=Path,MediaStreams'
+            page = self.jelly('/Items?Recursive=true&IncludeItemTypes=Movie,Episode&Fields=Path,MediaStreams,MediaSources'
                               '&EnableImages=false&EnableUserData=false&SortBy=DateCreated&SortOrder=Descending'
                               f'&StartIndex={start}&Limit=100')
             for item in page['Items']:
                 if not self.enabled:
                     raise InterruptedError
-                job = pending.pop(item.get('Path'), None)
-                if not job:
-                    continue
-                path = job['path']
-                if not any(t['Type'] == 'Video' for t in item.get('MediaStreams', [])):
-                    # Hold run.lock through the gap, even for a fast reply or a new process.
-                    sleep(1)
-                    if not self.enabled:
-                        raise InterruptedError
-                    if job['warm_after'] is None:
-                        db.execute('UPDATE work SET warm_after=? WHERE path=?', (time() + 1800, path))
-                    else:
-                        db.execute('UPDATE work SET warm=2, warm_after=NULL WHERE path=?', (path,))
-                    result = self.jelly('/Items/' + item['Id'] + '/PlaybackInfo')
-                    if not any(t['Type'] == 'Video' for src in result['MediaSources'] for t in src['MediaStreams']):
+                # A single Episode can change its primary Path. Match each
+                # version by its own STRM target, never by position or bitrate.
+                sources = item.get('MediaSources') or []
+                matches = []
+                if sources:
+                    if not unique(sources):
                         continue
-                db.execute('UPDATE work SET warm=0, warm_after=NULL WHERE path=?', (path,))
+                    for source in sources:
+                        job = targets.get(source.get('Path'))
+                        if job in pending:
+                            matches.append((job, source))
+                elif item.get('Path') in local:
+                    job = local[item['Path']]
+                    if job in pending:
+                        matches.append((job, item))
+                cold = []
+                for job, source in matches:
+                    if has_video(source):
+                        done(job)
+                    else:
+                        cold.append((job, source))
+                if not cold:
+                    continue
+                # Jellyfin 12.4 probes all versions in one GET. Reserve the
+                # retry for the whole request, settle only verified sources.
+                sleep(1)
+                if not self.enabled:
+                    raise InterruptedError
+                for job, _ in cold:
+                    if pending.pop(job)['warm_after'] is None:
+                        db.execute('UPDATE work SET warm_after=? WHERE path=?', (time() + 1800, job))
+                    else:
+                        db.execute('UPDATE work SET warm=2, warm_after=NULL WHERE path=?', (job,))
+                result = self.jelly('/Items/' + item['Id'] + '/PlaybackInfo')['MediaSources']
+                if sources and not unique(result):
+                    continue
+                for job, source in cold:
+                    if sources:
+                        if any(s.get('Id') == source['Id'] and s.get('Path') == source['Path']
+                               and has_video(s) for s in result):
+                            done(job)
+                    elif (len(result) == 1 and has_video(result[0]) and
+                          result[0].get('Id', item['Id']) == item['Id']):
+                        done(job)
             start += len(page['Items'])
             if not full or not page['Items'] or start >= page['TotalRecordCount']:
                 break
         # Jellyfin defers file events. Give the index fifteen minutes to catch up.
         db.executemany('UPDATE work SET warm=2 WHERE path=?',
-                       [(r['path'],) for local, r in pending.items()
-                        if not Path(local).is_file() or time() - Path(local).stat().st_mtime > 900])
+                       [(job,) for name, job in local.items() if job in pending
+                        and (not Path(name).is_file() or time() - Path(name).stat().st_mtime > 900)])
 
     def tick(self):
         if not self.enabled:
@@ -297,6 +389,7 @@ class Pilipala(_PluginBase):
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 return
+            alert.flush(self, db)
             full, retry = db.execute('SELECT scan,retry FROM control').fetchone()
             if time() < retry:
                 return
@@ -328,8 +421,13 @@ class Pilipala(_PluginBase):
             finally:
                 self.cache.clear()
 
+    def collect(self):
+        intake.round(self)
+
     def get_service(self):
-        return [{'id': 'PilipalaQueue', 'name': '直放入库待办',
+        return [{'id': 'PilipalaIntake', 'name': '直放取件',
+                 'trigger': CronTrigger(minute='*/5', second=35, timezone=settings.TZ), 'func': self.collect},
+                {'id': 'PilipalaQueue', 'name': '直放入库待办',
                  'trigger': CronTrigger(second=10, timezone=settings.TZ), 'func': self.tick},
                 {'id': 'PilipalaCheck', 'name': '直放库对账',
                  'trigger': CronTrigger(hour=3, minute=20, timezone=settings.TZ), 'func': self.reconcile}]
@@ -343,8 +441,13 @@ class Pilipala(_PluginBase):
     def stop_service(self):
         self.enabled = False
 
+    @staticmethod
+    def get_render_mode():
+        return 'vue', 'dist/assets'
+
     def get_page(self):
-        return []
+        from . import page
+        return page.get_page(self)
 
     def _accept(self, move):
         if self.enabled:
@@ -365,5 +468,6 @@ class Pilipala(_PluginBase):
         return self._accept(True)
 
     def get_api(self):
+        from . import page
         return [{'path': '/check', 'endpoint': self.check_sample, 'methods': ['POST']},
-                {'path': '/roundtrip', 'endpoint': self.move_sample, 'methods': ['POST']}]
+                {'path': '/roundtrip', 'endpoint': self.move_sample, 'methods': ['POST']}] + page.get_api(self)

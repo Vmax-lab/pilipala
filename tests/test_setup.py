@@ -7,6 +7,7 @@ from unittest import TestCase, main
 from unittest.mock import patch
 from urllib.parse import urlsplit, parse_qsl
 import json
+import os
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'deploy'))
@@ -126,7 +127,7 @@ class Installation(TestCase):
                     self.scan.update(State='Idle', LastExecutionResult={'EndTimeUtc': 'new', 'Status': 'Failed' if self.fail_scan else 'Completed'})
             return 200, [*self.updates, self.scan]
         elif path == '/Library/Refresh':
-            self.assertEqual(len(self.folders), 3)
+            self.assertEqual(len(self.folders), 4)
             self.assertEqual(method, 'POST')
             self.started = 0
         elif path == '/Library/PhysicalPaths':
@@ -188,7 +189,7 @@ class Installation(TestCase):
             self.assertTrue(err.getvalue())
             return
         self.assertEqual(rc, 0, err.getvalue())
-        self.assertEqual(json.loads(out.getvalue())['enabled_folders'], ['4'*32, '5'*32])
+        self.assertEqual(json.loads(out.getvalue())['enabled_folders'], ['4'*32, '5'*32, '6'*32])
 
     def test_empty_then_second_run_makes_no_changes(self):
         self.invoke()
@@ -208,23 +209,26 @@ class Installation(TestCase):
         self.assertEqual({k for k, v in scrape.items() if v == '仅缺失'},
                          {'movie_nfo', 'movie_poster', 'tv_nfo', 'tv_poster', 'episode_nfo'})
         self.assertTrue(self.plugin['enabled'])
-        self.assertEqual(self.changes[-1], '/api/v1/system/setting/Directories')
+        self.assertLess(self.changes.index('/api/v1/system/setting/Directories'),
+                        self.changes.index('/api/v1/plugin/Pilipala'))
         rules = self.settings['Directories']
         self.assertEqual([r['media_type'] for r in rules], [None, '电视剧'])
         for rule in rules:
             self.assertEqual(rule['storage'], 'intake-test')
             self.assertEqual(rule['storage'], rule['library_storage'])
-            self.assertEqual(rule['monitor_type'], 'monitor')
+            self.assertIsNone(rule['monitor_type'])
             self.assertEqual(rule['transfer_type'], 'move')
             self.assertTrue(rule['renaming'])
             self.assertFalse(rule['scraping'])
             self.assertEqual(rule['overwrite_mode'], 'never')
         self.assertEqual([f['Locations'][0] for f in self.folders],
-                         ['/library/Movies', '/library/Shows', '/library/_pilipala-check'])
-        self.assertEqual(self.users[OTHER]['EnabledFolders'], ['4'*32, '5'*32])
+                         ['/library/Movies', '/library/Shows', '/library/anime', '/library/_pilipala-check'])
+        self.assertEqual(self.users[OTHER]['EnabledFolders'], ['4'*32, '5'*32, '6'*32])
         self.assertEqual(self.users[OLD]['EnabledFolders'], ['4'*32])
         self.assertFalse(self.users[OTHER]['EnableDownload'])
-        self.assertIn('6'*32, self.users[PROBE]['EnabledFolders'])
+        self.assertEqual(self.users[PROBE]['EnabledFolders'], ['4'*32, '5'*32, '7'*32])
+        self.assertEqual(self.ldap['EnabledFolders'], ['4'*32, '5'*32, '6'*32])
+        self.assertEqual([f['CollectionType'] for f in self.folders], ['movies', 'tvshows', 'tvshows', 'movies'])
         self.assertFalse(self.users[PROBE]['EnableAllFolders'])
         self.assertEqual(self.updates[0]['Triggers'], [])
         self.assertEqual(self.ldap['Other'], 'keep')
@@ -237,6 +241,47 @@ class Installation(TestCase):
         self.invoke()
         self.assertEqual(self.changes, [])
         self.assertEqual(self.file.stat().st_mtime_ns, stamp)
+
+    def test_old_watchers_are_off_even_when_plugin_install_fails(self):
+        rules = setup.directory_rules(json.loads(self.file.read_text()))
+        unrelated = dict(name='unrelated', storage='other', download_path='/other', monitor_type='monitor')
+        self.settings['Directories'] = [unrelated, *(dict(r, monitor_type='monitor') for r in rules)]
+        self.fault = '/api/v1/plugin/install/Pilipala'
+        self.invoke(False)
+        saved = self.settings['Directories']
+        self.assertEqual(saved[0], unrelated)
+        self.assertEqual([x['monitor_type'] for x in saved[1:]], [None, None])
+        self.fault = None
+        self.invoke()
+        self.assertEqual(self.settings['Directories'], saved)
+
+    def test_old_rule_must_not_redirect_a_verified_target(self):
+        rule = setup.directory_rules(json.loads(self.file.read_text()))[1]
+        self.settings['Directories'] = [dict(rule, library_category_folder=True)]
+        self.invoke(False)
+        self.assertFalse(self.plugin.get('enabled'))
+
+    def test_foreign_watcher_cannot_take_over_inbox(self):
+        rule = dict(name='other', storage='intake-test', download_path='/incoming/sub', monitor_type='monitor')
+        self.settings['Directories'] = [rule]
+        self.invoke(False)
+        self.assertEqual(self.settings['Directories'], [rule])
+        self.assertFalse(self.plugin.get('enabled'))
+
+    def test_anime_must_be_an_independent_sibling(self):
+        lib = json.loads(self.file.read_text())
+        for bad in ('/', '/incoming', '/media/Shows', '/media/shows', '/media/Shows/anime',
+                    '/media/_pilipala-check', '/media/Movies', '/elsewhere/anime'):
+            with self.subTest(directory=bad):
+                self.file.write_text(json.dumps(dict(lib, anime=bad)))
+                self.invoke(False)
+                self.assertFalse(self.changes)
+
+    def test_previously_restricted_user_is_not_granted_anime(self):
+        self.users[OLD]['EnabledFolders'] = ['4'*32,'5'*32]
+        self.invoke()
+        self.assertEqual(self.users[OLD]['EnabledFolders'], ['4'*32,'5'*32])
+        self.assertFalse(self.users[OLD]['EnableAllFolders'])
 
     def test_unsafe_account_or_root_rejected(self):
         for path in ('/', '/x/../', '/x//data', 'relative'):
@@ -254,11 +299,11 @@ class Installation(TestCase):
         self.fault = '/api/v1/plugin/install/Pilipala'
         self.invoke(False)
         self.assertEqual(len(self.keys), 1)
-        self.assertNotIn('Directories', self.settings)
+        self.assertTrue(all(not r['monitor_type'] for r in self.settings.get('Directories', [])))
         self.fault = None
         self.invoke()
         self.assertEqual(len(self.keys), 1)
-        self.users[OLD]['EnabledFolders'].append('6'*32)
+        self.users[OLD]['EnabledFolders'].append('7'*32)
         self.invoke()
         self.assertEqual(self.users[OLD]['EnabledFolders'], ['4'*32])
 
@@ -292,7 +337,7 @@ class Installation(TestCase):
         (shows / 'notes.txt').write_text('keep')
         self.invoke()
         self.assertEqual([p.name for p in shows.iterdir()], ['notes.txt'])
-        for name in ('Movies', '_pilipala-check'):
+        for name in ('Movies', 'anime', '_pilipala-check'):
             self.assertEqual((self.root / name / '.keep').read_bytes(), b'')
         stamp = (self.root / 'Movies/.keep').stat().st_mtime_ns
         self.invoke()
@@ -318,16 +363,61 @@ class Installation(TestCase):
         self.ignore_policy = True
         self.invoke(False)
         self.assertNotIn('Directories', self.settings)
-        self.assertEqual(len(self.folders), 2)
+        self.assertEqual(len(self.folders), 3)
 
     def test_enabled_but_inactive_plugin_cannot_start_monitor(self):
         self.inactive = True
         self.invoke(False)
-        self.assertNotIn('Directories', self.settings)
+        self.assertTrue(all(not r['monitor_type'] for r in self.settings['Directories']))
 
     def test_plugin_update_triggers_read_back(self):
         self.ignore_triggers = True
         self.invoke(False)
+        self.assertNotIn('Directories', self.settings)
+
+    def test_alert_rotation_and_initial_key_use_one_verified_write(self):
+        url = 'https://example.invalid/notify?key=' + SECRET
+        original = self.file.stat()
+        with patch.dict(os.environ, MEDIA_ALERT_URL=url, ALERT_FORMAT='text'), \
+                patch.object(os, 'pwrite', wraps=os.pwrite) as write:
+            self.invoke()
+            write.assert_called_once()
+            self.assertEqual(write.call_args.args[2], 0)
+            first = json.loads(self.file.read_bytes())
+            self.assertEqual((first['jellyfin_key'], first['alert_url'], first['alert_format']), (KEY, url, 'text'))
+            length = self.file.stat().st_size
+            self.invoke()
+            write.assert_called_once()
+            os.environ.update(MEDIA_ALERT_URL='https://example.invalid/n', ALERT_FORMAT='json')
+            self.invoke()
+            self.assertEqual(write.call_count, 2)
+            data = self.file.read_bytes()
+            self.assertEqual(data, write.call_args.args[1])
+            self.assertEqual(len(data), length)
+            self.assertNotIn(SECRET.encode(), data)
+            self.assertEqual(json.loads(data), dict(first, alert_url='https://example.invalid/n', alert_format='json'))
+            self.assertEqual(self.file.stat().st_ino, original.st_ino)
+            self.assertEqual(self.file.stat().st_mode, original.st_mode)
+            os.environ.pop('ALERT_FORMAT')
+            self.invoke()
+            current = json.loads(self.file.read_bytes())
+            self.assertFalse({'alert_url', 'alert_format'} & current.keys())
+            self.assertTrue(self.plugin['enabled'])
+
+    def test_invalid_optional_alert_settings_do_not_prevent_intake(self):
+        for url, fmt in (('https://', 'text'), ('http://example.invalid/path', 'text'),
+                         ('https://user@example.invalid/path', 'text'), ('https://example.invalid/n', 'xml')):
+            with patch.dict(os.environ, MEDIA_ALERT_URL=url, ALERT_FORMAT=fmt):
+                self.invoke()
+                self.assertFalse({'alert_url', 'alert_format'} & json.loads(self.file.read_bytes()).keys())
+                self.assertTrue(self.plugin['enabled'])
+
+    def test_plugin_file_short_write_or_changed_readback_stops_setup(self):
+        with patch.object(os, 'pwrite', return_value=1):
+            self.invoke(False)
+        self.assertNotIn('Directories', self.settings)
+        with patch.object(os, 'pread', return_value=b'{}'):
+            self.invoke(False)
         self.assertNotIn('Directories', self.settings)
 
     def test_private_output_required(self):

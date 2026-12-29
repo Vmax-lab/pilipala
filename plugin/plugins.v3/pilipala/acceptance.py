@@ -21,7 +21,7 @@ def require(ok):
 
 def verify(app, library, move):
     root = app.movies.parent / CHECK
-    for tree in (app.inbox, app.movies, app.shows):
+    for tree in (app.inbox, app.movies, app.shows, app.anime):
         require(not (root.is_relative_to(tree) or tree.is_relative_to(root)))
     cloud = Alist(app.storage)
     source, dest = root / 'in', root / 'out'

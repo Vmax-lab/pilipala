@@ -2,6 +2,7 @@
 import hashlib
 import os
 import re
+import xml.etree.ElementTree as ET
 from codecs import BOM_UTF8, BOM_UTF16_BE, BOM_UTF16_LE
 from collections import Counter
 from contextlib import closing
@@ -18,8 +19,9 @@ SUB = {'.srt', '.ass', '.ssa', '.vtt'}
 LIMIT = 8 * 1024 * 1024
 TRACKS = 'CREATE TABLE IF NOT EXISTS tracks(path TEXT PRIMARY KEY, size INTEGER, mtime REAL, sha TEXT)'
 LABEL = re.compile(
-    r'(?:[. _-](?:zh(?:-cn|-tw)?|chs|cht|chi|zho|en|eng|jp|jpn|ja|ko|kor|und|'
-    r'ch[st][&_ ]eng|zh-en|bilingual|双语|中英双语|中英|default|forced|foreign|sdh|[0-9a-f]{8}))+$', re.I)
+    r'(?:[. _-](?:zh(?:-cn|-tw|-hans|-hant)?|chs|cht|hans|hant|chi|zho|en|eng|jp|jpn|ja|ko|kor|und|'
+    r'ch[st][&+](?:eng|jpn?)|简中|繁中|简日|繁日|简体|繁体|簡中|簡日|中日|'
+    r'bilingual|双语|中英双语|中英|default|forced|foreign|sdh|[0-9a-f]{8}))+$', re.I)
 
 
 def base(path):
@@ -73,7 +75,7 @@ def subtitle(data, source=None):
     return text.encode('utf-8-sig'), text
 
 
-def profile(path, text):
+def languages(path, text):
     if isinstance(text, bytes):
         _, text = subtitle(text)
     counts = Counter()
@@ -98,9 +100,24 @@ def profile(path, text):
         if found:
             counts.update(found | {'total'})
     minimum = max(3, int(counts['total'] * .15))
-    langs = [k for k in ('zh', 'ja', 'ko', 'en') if counts[k] >= minimum]
-    flags = re.split('[. _-]', path.stem.casefold())
-    return (langs or ['und'])[0], 'zh' in langs and len(langs) > 1, bool({'forced', 'foreign'} & set(flags)), 'sdh' in flags
+    return [k for k in ('zh', 'ja', 'ko', 'en') if counts[k] >= minimum]
+
+
+def profile(path, text):
+    return track_info(path, text)[:4]
+
+
+def track_info(path, text):
+    langs = languages(path, text)
+    flags = set(re.split(r'[. _&+-]', path.stem[len(base(path)):].casefold()))
+    forced = bool({'forced', 'foreign'} & flags)
+    dual = 'zh' in langs and len(langs) > 1
+    simplified = bool({'chs', 'hans', 'cn', '简体', '简中', '简日', '簡中', '簡日'} & flags)
+    traditional = bool({'cht', 'hant', 'tw', '繁体', '繁中', '繁日'} & flags)
+    label = ''
+    if 'zh' in langs and simplified != traditional:
+        label = ('简' if simplified else '繁') + ('日' if 'ja' in langs else '中')
+    return (langs or ['und'])[0], dual, forced, 'sdh' in flags, label
 
 
 def fetch_small(storage, item):
@@ -128,11 +145,10 @@ def subtitles(video, items, storage, db):
     for file in video.parent.iterdir():
         if (file.suffix.lower() in SUB and base(file) == video.stem
                 and not file.is_symlink() and file.stat().st_size <= local_limit):
-            data, text = subtitle(file.read_bytes())
+            data, _ = subtitle(file.read_bytes())
             known[digest(data)] = file
-            if '.default.' in file.name:
-                _, dual, forced, _ = profile(file, text)
-                preferred |= dual and not forced
+            if '.default.' in file.name.casefold():
+                preferred = True
     if not items:
         return sorted(known)
     # Sort candidate tracks without keeping every payload in memory.
@@ -145,17 +161,17 @@ def subtitles(video, items, storage, db):
             if saved and saved[0] in known:
                 continue
             data, text = subtitle(fetch_small(storage, item), path)
-            lang, dual, forced, sdh = profile(path, text)
-            pending.append((not dual, forced, path.suffix.lower() != '.ass', path, key, lang, sdh,
-                            spool.tell(), len(data)))
+            lang, dual, forced, sdh, label = track_info(path, text)
+            pending.append((not dual, forced, label != '简日', path.suffix.lower() != '.ass', path,
+                            key, lang, sdh, label, spool.tell(), len(data)))
             spool.write(data)
-        for single, forced, _, path, key, lang, sdh, offset, length in sorted(pending):
+        for single, forced, _, _, path, key, lang, sdh, label, offset, length in sorted(pending):
             spool.seek(offset)
             data = spool.read(length)
             sha = digest(data)
             if sha not in known:
                 default = not (single or forced or preferred)
-                name = video.stem + ('' if single else '.bilingual')
+                name = video.stem + ('.' + label if label else '') + ('' if single else '.bilingual')
                 suffix = ('.sdh' if sdh else '') + path.suffix.lower()
                 flags = '.forced' if forced else '.default' if default else ''
                 dst = video.with_name(f'{name}.{lang}{flags}{suffix}')
@@ -168,32 +184,78 @@ def subtitles(video, items, storage, db):
     return sorted(known)
 
 
-def metadata(video, show, root):
+def verified_nfo(show, video, fact, stage=None):
+    """Check the exact show, season and episode before exposing any STRM."""
+    season, episodes, ids = fact.get('season'), fact.get('episodes'), fact.get('episode_ids')
+    series = fact.get('media_id')
+    if (fact.get('root') != 'anime' or fact.get('action') != 'episode' or
+            type(season) is not int or season < 0 or not episodes or not ids or
+            len(episodes) != len(ids) or len(set(ids)) != len(ids) or
+            any(type(n) is not int or n <= 0 for n in (series, *episodes, *ids)) or
+            len(ids) > 2 or (len(ids) == 2 and episodes[1] != episodes[0] + 1)):
+        return False
+    number = f'S{season:02}E{episodes[0]:02}' + (f'-E{episodes[1]:02}' if len(ids) == 2 else '')
+    if (not show.name.endswith(f'[tmdbid={series}]') or video.parent.name != f'Season {season:02}' or
+            not re.search(r' ' + number + r'(?: - .+)?$', video.stem)):
+        return False
+    # A merged pair is represented by one episode NFO (the first episode).
+    # Its second ID and the inclusive range are verified in the intake record.
+    for dest, kind, expected in ((video.with_suffix('.nfo'), 'episodedetails', ids[0]),
+                                 (show / 'tvshow.nfo', 'tvshow', series)):
+        src = dest
+        if stage and not dest.exists() and not dest.is_symlink():
+            src = stage / dest.relative_to(show)
+        if src.is_symlink() or not src.is_file() or not 0 < src.stat().st_size <= 32 * 1024 * 1024:
+            return False
+        try:
+            node = ET.parse(src).getroot()
+        except (ET.ParseError, LookupError):
+            return False
+        if (node.tag != kind or [e.text for e in node.findall('tmdbid')] != [str(expected)] or
+                [e.text for e in node.findall("uniqueid[@type='tmdb']")] != [str(expected)]):
+            return False
+        if kind == 'episodedetails':
+            if ([e.text for e in node.findall('season')] != [str(season)] or
+                    [e.text for e in node.findall('episode')] != [str(episodes[0])]):
+                return False
+        elif src != dest:
+            labels = [tag for code, tag in (('JP', '日番'), ('CN', '国漫')) if code in fact.get('countries', [])]
+            for tag in labels or ['动画']:
+                if not any(e.text == tag for e in node.findall('tag')):
+                    ET.SubElement(node, 'tag').text = tag
+            src.write_bytes(ET.tostring(node, encoding='utf-8', xml_declaration=True))
+    return True
+
+
+def metadata(video, show, root, link=None, fact=None):
     """Scrape a scratch copy so a host override policy cannot replace curated files."""
     art = show or video.parent
     required = [video.with_suffix('.nfo')]
     if show:
         required.append(show / 'tvshow.nfo')
+
     def complete():
         posters = [p for p in art.iterdir() if p.stem.lower() in {'poster', video.stem.lower() + '-poster'}
                    and p.suffix.lower() in {'.jpg', '.jpeg', '.png', '.webp'}]
         return posters and all(not p.is_symlink() and p.is_file() and p.stat().st_size for p in required + posters)
     if complete():
-        return True
+        return not fact or verified_nfo(show, video, fact)
     with TemporaryDirectory(dir=root) as tmp:
         stage = Path(tmp) / art.name
         copy = stage / video.relative_to(art)
         copy.parent.mkdir(parents=True)
-        copy.write_bytes(video.read_bytes())
+        copy.write_bytes(link if link is not None else video.read_bytes())
         for path in ([stage, copy] if show else [copy]):
             entry = FileItem(storage='local', path=str(path), type='dir' if path.is_dir() else 'file',
                              name=path.name, basename=path.stem, extension=path.suffix[1:])
             if not ScrapingChain().scrape_metadata(entry, overwrite=False, recursive=False)[0]:
                 return False
+        if fact and not verified_nfo(show, video, fact, stage):
+            return False
         for source in stage.rglob('*'):
             if source.is_symlink() or source.suffix.lower() not in {'.nfo', '.jpg', '.jpeg', '.png', '.webp'}:
                 continue
             dest = art / source.relative_to(stage)
             if dest.parent in (art, video.parent) and not dest.exists() and 0 < source.stat().st_size <= 32 * 1024 * 1024:
                 create(dest, source.read_bytes())
-    return bool(complete())
+    return bool(complete()) and (not fact or verified_nfo(show, video, fact))
