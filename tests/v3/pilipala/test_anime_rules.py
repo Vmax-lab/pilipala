@@ -778,6 +778,112 @@ def fourth_blind_cases():
     ]
 
 
+def dated(item):
+    item["episode_details"] = {s: {e: {"date": "2024-01-01"} for e in table}
+                               for s, table in item["seasons"].items()}
+    return item
+
+
+def learn(path, candidates, identity, season, number, **extra):
+    choice = dict(kind="episode", media_id=identity, season=season, episodes=[number])
+    evidence = {path: dict(candidates=candidates, today="2026-12-29", correction=choice, **extra)}
+    row, = judge([file(path)], evidence, [])
+    assert (row.action, row.media_id, row.season, row.episodes) == ("episode", identity, season, (number,)), row
+    rule = memory_for(file(path), evidence, row)
+    assert rule is not None, row
+    return rule
+
+
+def test_anime_alias_seasons():
+    numbered = ["咒海回廊 第二季", "咒海回廊 第2期", "Jukai Corridor Season 2",
+                "Jukai Corridor 2nd Season", "Jukai Corridor S2"]
+    arcs = ["咒海回廊 死灭篇", "咒海回廊 柱训练篇", "Jukai Corridor Final Season",
+            "Jukai Corridor Blue Skies", "咒海回廊另章"]
+    merged = dated(tv(31, "咒海回廊", 2020, [2, 59], numbered + arcs + ["Jukai Corridor"]))
+    split = dated(tv(32, "咒海回廊", 2020, [2, 24, 35], numbered + arcs))
+    names = ["咒海回廊", "Jukai Corridor", "咒海回廊 起始篇", "Jukai Corridor Winter"]
+    split["names"] = names
+    for item in (merged, dict(merged, names=names), split):
+        for title in numbered + arcs:
+            for path in (f"[X] {title} - 05 [1080p].mkv", f"{title}/05.mkv"):
+                v = run(path, [item])
+                if item is split and title in numbered:
+                    assert (v.season, v.episodes) == (2, (5,)), (path, v)
+                else:
+                    assert v.action == "hold" and not v.dest, (path, v)
+        assert run("咒海回廊 S01E05.mkv", [item]).episodes == (5,)
+        assert run("咒海回廊 第二季/S01E05.mkv", [item]).action == "hold"
+    for title in names:
+        v = run(f"{title} S01E05.mkv", [split])
+        assert (v.season, v.episodes) == (1, (5,)), (title, v)
+    assert run("咒海回廊 S02E05.mkv", [merged]).action == "hold"
+    for title in ("咒海回廊 第二季", "咒海回廊 死灭篇", "Jukai Corridor Final Season"):
+        start = f"[X] {title} - 05 [1080p].mkv"
+        rule = learn(start, [merged], 31, 1, 29)
+        mp = dict(kind="episode", media_id=31, season=2, episodes=[6])
+        v = run(start.replace("05", "06"), [merged], [rule], today="2026-12-29", mp=mp)
+        assert (v.season, v.episodes) == (1, (30,)), v
+        assert run("[X] 咒海回廊 - 06 [1080p].mkv", [merged], [rule]).episodes == (6,)
+        assert run(start.replace("[X]", "[Y]"), [merged], [rule]).action == "hold"
+
+
+def test_anime_season_evidence():
+    item = tv(31, "咒海回廊", 2020, [2, 59])
+    mp = dict(kind="episode", media_id=31, season=2, episodes=[5])
+    for path in ("咒海回廊 - 05.mkv", "咒海回廊 S01E05.mkv", "咒海回廊 S00E01.mkv"):
+        assert run(path, [item], mp=mp).action == "hold"
+        for season in (None, 1):
+            assert run(path, [item], mp=dict(mp, season=season)).action == "episode"
+    item["seasons"].update({"2": {"60": 1001, "61": 1002}, "3": {"62": 1003}})
+    assert run("咒海回廊 62.mkv", [item], mp=mp).season == 3
+    assert run("咒海回廊 S03E62.mkv", [item], mp=mp).action == "hold"
+    assert run("咒海回廊 S02E60.mkv", [item], mp=mp).season == 2
+
+
+def test_anime_remembered_identity():
+    a = dated(tv(41, "完整世界", 2021, [0, 200], ["Whole World"]))
+    b = dated(tv(42, "完整世界", 2024, [0, 30], genre=18))
+    start, incoming = "完整世界 120.mp4", "完整世界 121.mp4"
+    first = learn(start, [a, b], 41, 1, 120)
+    second = learn(start, [b, a], 42, 1, 20)
+    today = "2026-12-29"
+    for group in ([a, b], [b, a]):
+        evidence = {incoming: dict(candidates=group, today=today)}
+        assert rules["source_number"](file(incoming), evidence) == "121"
+        assert rules["rememberable"](file(incoming), evidence)
+        assert rules["matches"](file(incoming), evidence, first)
+        assert run(incoming, group, today=today).action == "hold"
+        for memory in ([first], [first, first], [dict(second, scope=None), first]):
+            v = run(incoming, group, memory, today=today)
+            assert (v.media_id, v.season, v.episodes) == (41, 1, (121,)), v
+        for memory in ([first, second], [second, first]):
+            assert run(incoming, group, memory, today=today).action == "hold"
+        assert run(incoming, group, [first]).action == "hold"
+        assert run(incoming, group, [first], today=today, retry=True).action == "hold"
+        assert run(incoming, group, [first], today=today, error="候选过多").action == "hold"
+        assert run(incoming, group, [first], today=today, mp=dict(kind="episode", media_id=42)).action == "hold"
+        for path in ("完整世界 121.mkv", "[B] 完整世界 121.mp4", "发布/完整世界 121.mp4"):
+            assert run(path, group, [first], today=today).action == "hold"
+            assert not rules["matches"](file(path), {path: dict(candidates=group)}, first)
+    changed = deepcopy(a)
+    changed["seasons"]["1"]["2"] = 550000
+    assert run(incoming, [changed, b], [first], today=today).action == "hold"
+    assert run(incoming, [a, b], [second], today=today).episodes == (21,)
+
+
+def test_anime_rememberable():
+    for suffix, eligible in (("05", True), ("S02E03v2", True), ("第29話", True), ("OVA 01", False),
+                             ("SP 01", False), ("第0集", False), ("12.5", False), ("11-12", False),
+                             ("S00E01", False), ("S02E02 [27]", False), ("S02E02 [NCOP]", False)):
+        path = f"云灯环线 {suffix}.mkv"
+        evidence = {path: dict(candidates=[A])}
+        assert rules["rememberable"](file(path), evidence) is eligible, path
+        for guard in (dict(late_version=True), dict(retry=True), dict(candidates=[])):
+            guarded = {path: dict(evidence[path], **guard)}
+            assert not rules["rememberable"](file(path), guarded)
+    assert not rules["rememberable"](file("无候选.mp4"), {})
+
+
 def test_title_containment():
     cases = fourth_blind_cases()
     assert len(cases) == 40
