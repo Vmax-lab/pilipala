@@ -366,7 +366,10 @@ def _ids(candidate, season, episodes):
 
 
 def _scope(c, release, extension):
-    return [c["kind"], c["media_id"], c["year"], release.pattern, extension]
+    # Ignore only a revision next to the number. Keep the issuer, folders and edition.
+    head, tail = release.pattern
+    tail = re.sub(r"^([\]话話集)]?)[ ._-]*(?:\[v\d+\]|v\d+(?=[\W_]|$))", r"\1", tail)
+    return [c["kind"], c["media_id"], c["year"], [head, tail], extension]
 
 
 def _single(release):

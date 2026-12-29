@@ -260,6 +260,21 @@ def test_anime_memory():
     assert "星组" in preview["scope"] and "云灯环线" in preview["scope"]
     assert "S02E06" in preview["next"] and "30" in preview["next"]
     assert rules["source_number"](file(path), facts) == "29"
+    for release in ("28v2", "28V3", "28v12", "28 [v2]", "28 v3"):
+        revised = path.replace("29", release)
+        trial = {revised: dict(candidates=[item], today=today)}
+        assert rules["matches"](file(revised), trial, rule), revised
+        row, = judge([file(revised)], trial, [rule])
+        assert (row.season, row.episodes) == (2, (4,)) and "v" in row.label, row
+    revised = path.replace("29", "29v2")
+    revised_facts = {revised: origin}
+    selected, = judge([file(revised)], revised_facts, [])
+    from_revision = memory_for(file(revised), revised_facts, selected)
+    assert from_revision["scope"] == rule["scope"]
+    assert run(incoming, [item], [from_revision], today=today).episodes == (6,)
+    for other in (path.replace("星组", "星组v2"), path.replace("发行", "发行v3"),
+                  path.replace("[WEB]", "[WEB v2]"), path.replace("29", "28.5v2")):
+        assert not rules["matches"](file(other), {other: origin}, rule)
     assert run(incoming, [item]).action == "hold"
     assert run(incoming, [item], memory=[rule]).action == "hold"  # No reference date.
     for number in range(25, 37):
