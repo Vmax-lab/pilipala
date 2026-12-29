@@ -488,16 +488,122 @@ def test_anime_blind():
 
 def test_complete_intervals():
     # A suffix invalidating the right endpoint must not expose only the left one.
-    for sep in ("-", "~", "～", "—", "至", "到", "–", "〜", " - "):
+    for sep in ("-", "~", "～", "—", "至", "到", "–", "〜", " - ", "_", "+", "&", "、", " | "):
         for suffix in ("全", "全集", "完", "END", "fin", "合辑", "集", "卷", "话", "部", "版", "任选"):
             for left in ("1", "01"):
                 path = f"云灯环线/Season 01/{left}{sep}12{suffix}.mkv"
                 v = run(path, mp=dict(A, season=1, episodes=[1]))
                 assert v.action == "hold" and not v.dest, v
     for name in ("S01E01-12全集", "S01E01～12全", "S01E01-E12END", "S01E01 ~ E12全",
-                 "01-02全", "S01E01至02", "01〜02全", "S01E01-E02a", "S01E01-E02-E03", "S01E01 . . 12全集"):
+                 "01-02全", "S01E01至02", "01〜02全", "S01E01-E02a", "S01E01-E02-E03", "S01E01 . . 12全集", "S01E01_12全集", "S01E01&12全集"):
         assert run(f"云灯环线/Season 01/{name}.mkv").action == "hold", name
     for name, expected in (("01-02", (1, 2)), ("S01E01-E02", (1, 2)), ("S01E01v2", (1,)),
                            ("01-1080p", (1,)), ("S01E01-2160p", (1,)), ("S01E01 1920x1080", (1,))):
         got = run(f"云灯环线/Season 01/{name}.mkv")
         assert got.episodes == expected, got
+
+
+def third_blind_cases():
+    a = tv(1, "雾港侦探社", 2026, [3, 24], ["Mist Harbor Detectives", "霧港偵探社", "Kirikou Tanteisha"])
+    b = tv(2, "86号公路", 2024, [0, 12, 12], ["Route 86"], country="CN")
+    c = tv(3, "第七区", 2025, [0, 16], ["District 7", "Seventh Zone"], country="CN")
+    d = tv(4, "OP少女", 2026, [1, 12], ["OP Shoujo"])
+    e = tv(5, "长夜行", 2020, [0, 120], ["Long Night"], country="CN")
+    return [
+        ("[ANi] 雾港侦探社 - 05 [1080P][Baha][WEB-DL][AAC AVC][CHT].mp4", a, "1:5"),
+        ("[Sakurato] Mist Harbor Detectives [05][HEVC-10bit 1080p AAC][CHS&CHT].mkv", a, "1:5"),
+        ("[Nekomoe kissaten][Mist Harbor Detectives][05][1080p][JPSC].mp4", a, "1:5"),
+        ("[DBD-Raws][雾港侦探社][05][1080P][BDRip][HEVC-10bit][FLACx2].mkv", a, "1:5"),
+        ("[VCB-Studio] Mist Harbor Detectives [05][Ma10p_1080p][x265_flac_aac].mkv", a, "1:5"),
+        ("[VCB-Studio] Mist Harbor Detectives [NCED_EP05][Ma10p_1080p].mkv", a, "featurettes"),
+        ("[VCB-Studio] Mist Harbor Detectives [Menu01][Ma10p_1080p].mkv", a, "ignore"),
+        ("[VCB-Studio] Mist Harbor Detectives [SP02][Ma10p_1080p].mkv", a, "hold"),
+        ("[VCB-Studio] Mist Harbor Detectives [IV01][1080p].mkv", a, "hold"),
+        ("Mist.Harbor.Detectives.S01E05.1080p.CR.WEB-DL.DUAL.AAC2.0.H.264-VARYG.mkv", a, "1:5"),
+        ("Mist.Harbor.Detectives.E05.WEB-DL.4K.H265.AAC-HHWEB.mp4", a, "1:5"),
+        ("雾港侦探社.第05集.4K.mp4", a, "1:5"),
+        ("雾港侦探社 05.mp4", a, "1:5"),
+        ("雾港侦探社_05_1080p.mp4", a, "1:5"),
+        ("雾港侦探社/05.mp4", a, "1:5"),
+        ("雾港侦探社/第五话.mp4", a, "1:5"),
+        ("雾港侦探社 全24集/雾港侦探社 05.mp4", a, "1:5"),
+        ("雾港侦探社 05 (1).mp4", a, "hold"),
+        ("雾港侦探社 05 1920x1080.mp4", a, "1:5"),
+        ("雾港侦探社 05 23.976fps.mp4", a, "1:5"),
+        ("雾港侦探社 25.mkv", a, "hold"),
+        ("雾港侦探社 05 重制版.mkv", a, "1:5"),
+        ("86号公路 S02E03.mp4", b, "2:3"),
+        ("86号公路 第二季 03 4K.mp4", b, "2:3"),
+        ("86号公路 - 03.mp4", b, "hold"),
+        ("Route.86.S01E12.mkv", b, "1:12"),
+        ("86号公路 2 - 03.mkv", b, "hold"),
+        ("86号公路II 03.mkv", b, "hold"),
+        ("第七区 07.mp4", c, "1:7"),
+        ("第七区 第07集.mp4", c, "1:7"),
+        ("District 7 - 12 [1080p].mkv", c, "1:12"),
+        ("District.7.S01E12.mkv", c, "1:12"),
+        ("第七区 12.mp4", c, "1:12"),
+        ("OP少女 - 03 [1080p].mkv", d, "1:3"),
+        ("[X] OP少女 [NCOP].mkv", d, "featurettes"),
+        ("OP少女 SP.mkv", d, "hold"),
+        ("长夜行 108.mp4", e, "1:108"),
+        ("长夜行 第108话 4K HDR.mp4", e, "1:108"),
+        ("长夜行 1080p 108.mp4", e, "1:108"),
+        ("长夜行 108-109.mp4", e, "1:108-109"),
+        ("长夜行 720.mp4", e, "hold"),
+    ]
+
+
+def test_marked_numbers_and_frame_rates():
+    cases = third_blind_cases()
+    assert len(cases) == 41
+    for path, item, expect in cases:
+        v = run(path, [item])
+        assert outcome(v) == expect, (path, expect, v)
+    item = cases[0][1]
+    for tag in ("NCOP", "NCED", "OP", "ED", "PV", "CM", "Menu", "IV", "SP"):
+        for suffix in ("_EP05", "EP05", "_05", " 05", "05v2", "_01-12"):
+            path = f"[VCB-Studio] 雾港侦探社 [{tag}{suffix}][Ma10p_1080p].mkv"
+            v = run(path, [item])
+            assert v.action in {"ignore", "extra", "hold"}, v
+            if tag in {"NCOP", "NCED", "OP", "ED", "PV"}:
+                assert v.action == "extra", v
+    for fps in ("23.976fps", "24fps", "59.94fps", "60帧", "30FPS", "29.97 fps", "120幀"):
+        assert run(f"雾港侦探社 05 {fps}.mp4", [item]).episodes == (5,), fps
+        assert run(f"雾港侦探社 {fps}.mp4", [item]).action == "hold"
+    for name in ("PV S01E02", "S01E01 NCEDv2 (1080p)", "S01E01 NCEDv2 10bit", "S01E01 NCEDv2 H.264 AC3",
+                 "S01E01 NCOP_v2_1080p_x264", "S01E01 PV2 (HD)", "S01E01 - Trailer (1080p)",
+                 "S01E01 - Trailer HEVC", "S01E01 [NCOP 1080p]", "S01E01 NCOP01 + NCED01", "CM S01E01",
+                 "[PV 1080p] S01E01", "S01E01 (NCOP)", "S01E01 - Sample (1min)", "S01E01 OP01&ED01"):
+        assert run(f"雾港侦探社 {name}.mkv", [item]).action in {"hold", "extra"}, name
+
+
+def test_codec_disambiguation():
+    def labels(*tags):
+        files = [file(f"云灯环线 S01E01 {tag}.mkv") for tag in tags]
+        facts = {f.path: {"candidates": [A]} for f in files}
+        result = judge(files, facts, [])
+        assert result == judge(files[::-1], facts, [])[::-1]
+        return result
+
+    for left, right in (("BD H264", "BD H.264"), ("WEB x264", "WEB avc"), ("WEB x265", "WEB H.265"),
+                        ("WEB x265", "WEB hevc"), ("BD FLAC AVC", "BD H.264 FLAC")):
+        assert all(r.action == "hold" for r in labels(left, right))
+    for pair in (("x264", "x265"), ("BD x265", "BD x264"), ("WEB FLAC", "WEB AAC")):
+        one, two = labels(*pair)
+        assert one.dest and two.dest and one.label != two.label
+        assert " - " in one.dest and " - " in two.dest
+
+
+def test_bonus_folders_and_technical_tags():
+    for mark in ("NCED01", "NCEDv2", "CM", "Sample", "PV01", "预告片", "PV", "NCOP_EP05"):
+        for tech in ("1080p.BluRay.H264", "1080p.WEB-DL.x265", "WEB-DL.1080p.AAC2.0.H264",
+                     "WEB.1080p.H.265.AAC5.1", "720p.DTS5.1", "1080p.Crunchyroll.AV1"):
+            v = run(f"云灯环线 S01E03.{mark}.{tech}.mkv", mp=dict(A, season=1, episodes=[3]))
+            assert v.action in {"extra", "hold"} and not v.episodes, (mark, tech, v)
+    for directory in ("特典映像", "BD特典", "NCOP&NCED", "NCOP+NCED", "BluRay 特典", "映像特典"):
+        v = run(f"云灯环线/Season 01/{directory}/01.mkv")
+        assert v.action in {"extra", "hold"} and not v.episodes, v
+    for name in ("全集", "01_12全集", "S01E01_12全集", "01+12全集", "01&12全集", "01.12全集"):
+        assert run(f"云灯环线/Season 01/{name}.mkv").action == "hold"
+    assert run("云灯环线 第一季 全集/01.mkv").episodes == (1,)

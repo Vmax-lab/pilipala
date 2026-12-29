@@ -62,44 +62,64 @@ def _word(pattern, text):
 _MARKERS = (
     ("ignore", r"bdmenu|(?:top *)?menu|(?:tv *)?cm(?: *collection)?|sample|scans?|菜单|菜單|样片|樣片|广告片|廣告片|\d+s *cm"),
     ("trailers", r"pv|trailers?|teasers?|promos?|(?:tv *)?spot|预告片?|預告片?|予告編?|先行映像|先导片|先導片"),
-    ("featurettes", r"nc *(?:op|ed)|creditless *(?:opening|ending|op|ed)|无字幕片[头尾]"),
+    ("featurettes", r"nc *(?:op|ed)(?: *[&+] *nc *(?:op|ed))*|creditless *(?:opening|ending|op|ed)|无字幕片[头尾]"),
     ("interviews", r"interviews?|(?:声优|聲優)?(?:访谈|訪談)"),
     ("behind the scenes", r"behind *the *scenes|making *of|幕[后後](?:制作|製作)?"),
     ("extras", r"bonus|extras?|featurettes?|op|ed|mv|花絮|主题曲|主題曲"),
 )
 
 
+_FRAMES = r"(?<!\d)\d{1,3}(?:\.\d+)?\s*(?:fps|帧|幀)(?![a-z0-9])"
+_TECH = re.compile(_FRAMES + r"|(?<![a-z0-9])(?:\d{3,4}[pi]|\d{3,5}x\d{3,5}|\d+bit|\d+min|4k|hd|"
+                   r"web(?:[. _-]?dl|rip)?|bd(?:rip)?|blu[. _-]?ray|[hx]\.?26[45]|av1|hevc|avc|jp|"
+                   r"(?:aac|flac|dts|ddp?|ac-?3|opus)(?:x\d+|[. _-]?\d\.\d)?)(?![a-z0-9])")
+_MARKED_NUMBER = r"(?: *(?:ep?)? *\d+s?(?: +\d+)?)?(?: *v\d+)?"
+
+
 def _marker(value):
-    value = re.sub(r"[._-]+", " ", value).strip()
+    value = re.sub(r"[(). _-]+", " ", _TECH.sub(" ", value)).strip()
     value = re.sub(r"^(?:剧场版|劇場版)\s*", "", value)
     for label, pattern in _MARKERS:
-        if re.fullmatch(r"(?:" + pattern + r")(?: *\d+s?)?(?: *v\d+)?", value):
+        if re.fullmatch(r"(?:" + pattern + ")" + _MARKED_NUMBER, value):
             return label
     return ""
 
 
 def _purpose(text):
     directory, _, leaf = text.rpartition("/")
-    explicit = _EXPLICIT.search(leaf) or _CHAPTER.search(leaf)
-    numbered = re.sub(r"\[([^]]+)\]", lambda m: _blank(m) if _marker(m[1]) else m[0], leaf)
-    number = explicit or _BARE.search(_NO_NUMBER.sub(_blank, _SEASON.sub(_blank, numbered)))
     tags = re.findall(r"\[([^]]+)\]", leaf)
     labels = [_marker(v) for v in tags + directory.split("/")]
+    # In [NCED_EP05], EP05 says which episode owns the ending.
+    numbered = re.sub(r"\[([^]]+)\]", lambda m: _blank(m) if _marker(m[1]) else m[0], leaf)
+    explicit = _EXPLICIT.search(numbered) or _CHAPTER.search(numbered)
+    number = explicit or _BARE.search(_NO_NUMBER.sub(_blank, _SEASON.sub(_blank, numbered)))
     plain = re.sub(r"\[[^]]*\]", _blank, leaf)
     if not explicit and _marker(plain):
         number = None
-    tail = plain[number.end():] if number else plain
-    token = re.sub(r"(?<!\w)(?:\d{3,4}p|4k|web[- ]?dl|web|bd|bdrip|bluray)\b", " ", tail).strip()
-    label = _marker(token)
-    if label and number and token in {"menu", "sample"}:
+    if number:
+        labels.append(_marker(_SEASON.sub(" ", plain[:number.start()])))
+    tail = plain[number.end():].strip() if number else plain
+    label = _marker(tail)
+    if label and number and tail == "menu":
         label = ""
-    if label and number and token in {"trailer", "interview", "cm", "pv", "op", "ed"}:
+    if label and number and tail in {"trailer", "interview", "cm", "pv", "op", "ed"}:
         raise _Hold("附加标记可能是集名，请核实。")
+    if not label and number and _TECH.search(tail):
+        leading = re.split(r"[. _()-]+", tail.strip(" ._-()"), maxsplit=1)[0]
+        _require(not _marker(leading), "附加标记和技术参数混在一起，请核实。")
     labels.insert(0, label)
     if "ignore" in labels:
         _require(not number, "菜单、样片或广告与集号并存，请核实。")
         return "ignore"
-    return next((value for value in labels if value), "")
+    distinct = set(labels) - {"", "extras"}
+    _require(len(distinct) <= 1, "附加标记不一致。")
+    if distinct:
+        return distinct.pop()
+    if "extras" in labels:
+        return "extras"
+    _require(not re.search(r"(?<![^\W_])(?:nc[. _-]*(?:op|ed)|(?:pv|op|ed|cm)\d+)(?:v?\d+)?(?![^\W_])", leaf),
+             "附加标记不明确。")
+    return ""
 
 
 def _title_text(stem, candidate):
@@ -128,7 +148,7 @@ _BUNDLE = re.compile(_SEASONS.pattern + r"|\[\d+[-~]\d+[^]]*\]")
 _SEGMENT = re.compile(r"(?<![a-z0-9])(?:i{2,3}|iv|vi{0,3}|(?:the[ ._-]*)?final[ ._-]*season|(?:part|cour|pt)[. _-]*(?:\d+|[iv]+)"
                       r"|\d+(?:st|nd|rd|th)[. _-]*cour|track)(?![a-z0-9])|最终季|最終季|完结季|[上下后後前]半|"
                       r"クール|新篇|续篇|第" + _NUM + r"部")
-_SPECIAL = r"(?<![a-z])(?:ova|oad|ona|specials?|sps?)(?=v\d+|[^a-z]|$)|" \
+_SPECIAL = r"(?<![a-z])(?:ova|oad|ona|specials?|sps?|iv)(?=ep?\d+|v\d+|[^a-z]|$)|" \
            r"(?<![^\W_])(?:特[别別](?:篇|編|节目|節目)?|特典|[总總]集篇|番外篇?|完结篇|[前后後]篇|序章|recap)(?![^\W_])"
 
 
@@ -224,10 +244,10 @@ _EXPLICIT = re.compile(r"(?<![a-z])(?:ep(?:isode)?|e)[. _-]*(" + _AMOUNT +
                        r")(?:(?:[~-]e?|e)(" + _AMOUNT + r"))?(?!\d)|"
                        r"(?<![a-z0-9])\d{1,2}x(\d{1,3})(?!\d)")
 _CHAPTER = re.compile(r"第(" + _AMOUNT + r"|" + _NUM + r")[集话話]")
-_INTERVAL = re.compile(r"(\d+)\s*(?:[-~〜–—至到]|to|(?:\.\s*){2,})\s*(?:ep?|第)?\s*(\d+)")
+_INTERVAL = re.compile(r"(\d+)\s*(?:[-~〜–—至到_+&,、|]|to|(?:\.\s*){2,})\s*(?:ep?|第)?\s*(\d+)")
 _BARE = re.compile(r"(?<![^\W_])(" + _AMOUNT + r")(?:[-~](" + _AMOUNT +
                    r"))?(?=(?:v\d+|fin|end)\b|[\W_]|$)")
-_NO_NUMBER = re.compile(r"(?<![a-z0-9])(?:19|20)\d{2}(?![a-z0-9])|(?<![a-z0-9])(?:360|480|540|720|1080|2160|4320)[pi]?"
+_NO_NUMBER = re.compile(_FRAMES + r"|(?<![a-z0-9])(?:19|20)\d{2}(?![a-z0-9])|(?<![a-z0-9])(?:360|480|540|720|1080|2160|4320)[pi]?"
                         r"|\b(?:\d{3,5}x\d{3,5}|[hx][. ]?26[45]|aac|dts|ddp?|flac|av1|vol|disc|cd|repack)"
                         r"(?:[. _-]*\d(?:\.\d)?)?\b|\b[0-9a-f]{8}\b|(?<!\d)[257]\.1\b")
 
@@ -245,10 +265,10 @@ def _key(raw):
 
 def _release(stem, text):
     leaf = text.rsplit("/", 1)[-1]
-    _require(not re.search(r"合集|先行版|[(\[\s][上下][)\]]|(?:集|话|話)[上下]$|"
+    _require(not re.search(r"合集|全集|合辑|先行版|[(\[\s][上下][)\]]|(?:集|话|話)[上下]$|"
                            r"(?<![a-z])e(?:p)?\d+[a-d](?![a-z])", leaf),
              "范围或分片不明确。")
-    clean = _NO_NUMBER.sub(_blank, leaf)
+    clean = _NO_NUMBER.sub(_blank, _TECH.sub(_blank, leaf))
     clean = _SEGMENT.sub(_blank, clean)
     # Inspect both endpoints before the token matcher can backtrack to a single number.
     spans = list(_INTERVAL.finditer(_SEASON.sub(_blank, clean)))
@@ -370,10 +390,10 @@ def _resolve(candidate, entry, release, text, season, memory, extension):
         return confirmed
     _require(not local and not _SEGMENT.search(text), "分段或并列编号缺少已核映射。")
     markers = _BUNDLE.sub("", text)
-    if re.search(_SPECIAL, markers):
+    if re.search(_SPECIAL, markers) or "特典" in markers.rpartition("/")[0]:
         leaf = text.rsplit("/", 1)[-1]
         _require(season is not None and _EXPLICIT.search(leaf) and
-                 (season == 0 or (re.search(r"[总總]集篇", leaf) and
+                 ((season == 0 and _SEASON.search(leaf)) or (re.search(r"[总總]集篇", leaf) and
                                   not re.search(_SPECIAL, re.sub(r"[总總]集篇", "", markers)))),
                  "特别篇的发行号需核对原单集。")
     _require(all(k.isdecimal() for k in keys), "小数集缺少已核映射。")
@@ -516,42 +536,53 @@ def _one(file, facts, memory):
         return Verdict(path, "hold", reason="季集表或输入资料不完整。")
 
 
+def _codec(path):
+    tags = re.findall(r"(?<![a-z0-9])(?:x26[45]|h[. ]?26[45]|av1|hevc|avc|aac|flac|dts|opus)(?![a-z0-9])",
+                      _normal(path))
+    return " ".join(sorted({"AVC" if t.endswith("264") else "HEVC" if t.endswith("265") else t.upper()
+                            for t in tags}))
+
+
+def _slot(row):
+    return row.root, _normal(row.dest.rsplit(".", 1)[0])
+
+
 def _unique(rows):
-    # The cloud can keep two extensions. Both would still create the same STRM.
+    # Two extensions can still create the same STRM. Expand labels only on a collision.
     names, episodes = defaultdict(list), defaultdict(list)
     for i, row in enumerate(rows):
-        if not row.dest:
-            continue
-        names[_normal(row.dest.rsplit(".", 1)[0])].append(i)
-        for episode in row.episodes or ((None,) if row.action == "movie" else ()):
-            episodes[row.kind, row.media_id, row.season, episode].append(i)
+        if row.dest:
+            names[_slot(row)].append(i)
+            for episode in row.episodes or ((None,) if row.action == "movie" else ()):
+                episodes[row.kind, row.media_id, row.season, episode].append(i)
     blocked = set()
+    for indices in names.values():
+        if len(indices) < 2:
+            continue
+        for i in indices:
+            row = rows[i]
+            tag = _codec(row.path) if row.root == "anime" and row.action == "episode" else ""
+            if not tag:
+                blocked.update(indices)
+                break
+            base, ext = row.dest.rsplit(".", 1)
+            try:
+                dest = base + (" " if row.label else " - ") + tag + "." + ext
+                _safe(dest)
+                rows[i] = row._replace(dest=dest, label=(row.label + " " + tag).strip())
+            except _Hold:
+                blocked.update(indices)
+    names.clear()
+    for i, row in enumerate(rows):
+        if row.dest:
+            names[_slot(row)].append(i)
+    for indices in names.values():
+        if len(indices) > 1:
+            blocked.update(indices)
     for indices in episodes.values():
         if len(indices) > 1 and (any(not rows[i].label for i in indices) or
                                  len({rows[i].episodes for i in indices}) > 1):
             blocked.update(indices)
-    for indices in names.values():
-        if len(indices) < 2:
-            continue
-        labels = {}
-        for i in indices:
-            row = rows[i]
-            if row.root == "anime" and row.action == "episode":
-                tags = re.findall(r"(?<![a-z0-9])(?:x26[45]|h[. ]?26[45]|av1|hevc|avc|aac|flac|dts|opus)(?![a-z0-9])",
-                                  _normal(row.path))
-                labels[i] = " ".join(tag.upper() for tag in tags)
-        if len(set(labels.values())) != len(indices) or not all(labels.values()):
-            blocked.update(indices)
-            continue
-        for i, tag in labels.items():
-            row = rows[i]
-            base, ext = row.dest.rsplit(".", 1)
-            try:
-                dest = f"{base} {tag}.{ext}"
-                _safe(dest)
-                rows[i] = row._replace(dest=dest, label=f"{row.label} {tag}")
-            except _Hold:
-                blocked.update(indices)
     for i in blocked:
         rows[i] = Verdict(rows[i].path, "hold", reason="同集版本、合播范围或本地文件名冲突。")
     return rows
