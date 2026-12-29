@@ -145,7 +145,15 @@ class Trial:
         self.now += seconds
         self.app.tick()
 
+    def approve(self, dst, src=SRC, size=42):
+        # These publication fixtures start after intake has verified the final file.
+        with closing(self.app.database()) as db:
+            db.execute("""INSERT OR IGNORE INTO intake(id,storage,src,stamp,status,dest,slot,plan)
+                          VALUES(?,?,?,?,'done',?,?,?)""",
+                       (dst, self.app.storage, src, plugin.intake._stamp(item(src, size)), dst, dst, '{"action":"movie"}'))
+
     def send(self, dst=MOVIE, src=SRC, size=42, success=True, storage='alist'):
+        self.approve(dst, src, size)
         source, dest = item(src, size), item(dst, size)
         dest.storage = storage
         info = TransferInfo(fileitem=source, target_item=dest, transfer_type='move', success=success)
@@ -193,7 +201,7 @@ def trial():
     with TemporaryDirectory() as tmp, store() as (_, remote):
         root = Path(tmp)
         (root / 'settings.json').write_text(json.dumps({'storage': 'alist', 'incoming': '/incoming',
-            'movies': '/media/Movies', 'series': '/media/Shows', 'jellyfin_key': 'fake'}))
+            'movies': '/media/Movies', 'series': '/media/Shows', 'anime': '/media/anime', 'jellyfin_key': 'fake'}))
         with patch.dict(os.environ, STRM_PREFIX=PREFIX), patch.object(plugin, 'CONFIG', root / 'settings.json'), \
              patch.object(plugin, 'LIBRARY', root / 'library'):
             t = Trial(root, remote)
@@ -210,7 +218,7 @@ def test_movie_one_preview_duplicate_event_and_empty_cleanup_refused():
     with trial() as t:
         assert SnapshotStore.adjust_interval(99) == 5
         assert SnapshotStore.adjust_interval(100) == 10
-        assert len(t.app.get_service()) == 2
+        assert {s['id'] for s in t.app.get_service()} == {'PilipalaQueue', 'PilipalaCheck', 'PilipalaIntake'}
         t.remote.files[Path(MOVIE)] = 42
         t.sidecar('/incoming/Original.2026.zh.ass', DUAL)
         t.send()
@@ -352,6 +360,9 @@ def test_empty_library_import_does_not_probe_back_catalog_but_lost_event_recover
         t.restart()
         t.remote.files[Path(SHOW)] = 42
         t.app.reconcile()
+        assert not t.local(SHOW).exists()
+        t.approve(SHOW)
+        t.app.reconcile()
         t.advance()
         assert len(t.reads) == 1
         t.app.reconcile()
@@ -376,6 +387,7 @@ def test_numbered_storage_event_through_stock_dispatcher():
         binding = EventBindingResolver(lock=Lock(), resolvers=lambda: {'plugins': manager.resolve_event_handler_instance})
         dispatch = EventDispatcher(registry=Mock(), binding_resolver=binding, event_factory=Event,
                                    error_handler=Mock(), async_handle_sink=Mock(), sync_handle_sink=Mock())
+        t.approve(MOVIE)
         for storage in ('storage-1', 'storage-2'):
             source, dest = item(SRC), item(MOVIE)
             source.storage = dest.storage = storage
@@ -441,7 +453,7 @@ def test_warm_is_serial_and_fast_responses_stay_one_second_apart():
     with trial() as t:
         for path in (MOVIE, SHOW):
             t.remote.files[Path(path)] = 42
-            t.send(path)
+            t.send(path, '/incoming/' + Path(path).name)
         t.advance()
         starts = []
         def clock(path, body=None):
@@ -533,7 +545,7 @@ def test_cannot_replace_existing_files_or_escape_through_links():
         assert not t.updates and t.local().read_text() == 'curated'
         (plugin.LIBRARY / 'Shows').symlink_to(t.root, target_is_directory=True)
         t.remote.files[Path(SHOW)] = 42
-        t.send(SHOW)
+        t.send(SHOW, '/incoming/Other.S01E02.mp4')
         t.advance()
         assert not t.updates and not t.local(SHOW).exists()
 
@@ -715,6 +727,9 @@ def test_typed_event_payload_and_verified_remote_size():
         t.remote.files[Path(MOVIE)] = 42
         data = TransferResultContractData(fileitem=item(SRC), transferinfo=TransferInfo(target_item=item(MOVIE)))
         t.app.transferred(Event(EventType.TransferComplete, data))
+        assert t.row() is None
+        t.approve(MOVIE)
+        t.app.transferred(Event(EventType.TransferComplete, data))
         t.advance()
         assert t.local().exists()
         t.app.stop_service()
@@ -840,7 +855,7 @@ def fixture():
 def test_upgrade_sample_is_read_only_and_not_a_real_job():
     with fixture() as t:
         before = dict(t.remote.files)
-        api = t.app.get_api()
+        api = t.app.get_api()[:2]
         assert [a['path'] for a in api] == ['/check', '/roundtrip']
         assert all(a['methods'] == ['POST'] and not a.get('allow_anonymous') for a in api)
         assert api[0]['endpoint']() == '1'*32
@@ -917,11 +932,13 @@ def test_upgrade_endpoints_use_stock_auth_and_response_format():
         web = FastAPI()
         pid = type(t.app).__name__
         routes = FastAPIDynamicRouteRegistry(web, lambda: [pid], PluginProjection({pid: t.app}).apis,
-                                            None, access.verify_apikey, '/api/v1/plugin', plugin.logger)
+                                            access.verify_token, access.verify_apikey, '/api/v1/plugin', plugin.logger)
         routes.update(pid, 'add')
         with TestClient(web) as client:
             url = '/api/v1/plugin/Pilipala/'
             headers = {'X-API-KEY': 'test_key'}
+            for name in ('held', 'correct', 'revoke'):
+                assert any(route.path == url+name for route in web.routes)
             assert client.post(url+'check').status_code == 401
             assert client.post(url+'roundtrip', headers={'X-API-KEY': 'incorrect'}).status_code == 401
             assert not t.remote.calls

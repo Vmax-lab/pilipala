@@ -1,4 +1,4 @@
-"""MoviePilot v3 post-transfer plugin. Only the stock monitor moves real media."""
+"""Publish verified transfers to the local Jellyfin library."""
 import fcntl
 import json
 import os
@@ -16,7 +16,7 @@ from app.chain.media import MediaChain
 from app.modules.filemanager.storages.alist import Alist
 from app.schemas.file import FileItem
 from app.schemas.transfer import TransferInfo
-from app.schemas.types import EventType
+from app.schemas.types import ChainEventType, EventType
 from app.sdk.config import settings
 from app.sdk.events import eventmanager
 from app.sdk.logging import logger
@@ -24,6 +24,7 @@ from app.sdk.media import MetaInfoPath, resolve_media_identity
 from app.sdk.plugin import _PluginBase
 from app.sdk.queries import list_transfer_history
 
+from . import alert, intake
 from .acceptance import verify
 from .files import TRACKS, SUB, base, create, digest, metadata, subtitles
 
@@ -62,9 +63,9 @@ def target(sub, history):
 
 class Pilipala(_PluginBase):
     plugin_name = '本地直放库'
-    plugin_desc = '核对整理落点，在本地生成 STRM、字幕和图文，通知 Jellyfin 并预读新片。'
+    plugin_desc = '预览电影、剧集和番剧，核对整理落点，在本地生成 STRM、字幕和图文，通知 Jellyfin 并预读新片。'
     plugin_icon = 'scraper.svg'
-    plugin_version = '1.1.2'
+    plugin_version = '1.2.0'
     plugin_author = 'pilipala'
     plugin_config_prefix = 'pilipala_'
     supports_storage_instances = True
@@ -78,14 +79,19 @@ class Pilipala(_PluginBase):
         self.state = self.get_data_path()
         self.cfg = json.loads(CONFIG.read_text())
         self.storage = self.cfg['storage']
-        self.inbox, self.movies, self.shows = roots = [Path(self.cfg[k]) for k in ('incoming', 'movies', 'series')]
+        self.inbox = Path(self.cfg['incoming'])
+        self.roots = tuple(Path(self.cfg[k]) for k in ('movies', 'series', 'anime'))
+        self.movies, self.shows, self.anime = self.roots
         self.prefix = os.environ['STRM_PREFIX']
-        if (not all(valid(p) for p in roots) or self.movies.parent != self.shows.parent or
-                self.movies == self.shows or any(p.is_relative_to(self.inbox) or self.inbox.is_relative_to(p)
-                                               for p in roots[1:]) or not self.storage or
+        if (not all(valid(p) and p.name for p in (self.inbox, *self.roots)) or
+                len({p.parent for p in self.roots}) != 1 or len({p.name.casefold() for p in self.roots}) != 3 or
+                any(p.is_relative_to(self.inbox) or self.inbox.is_relative_to(p) or
+                    p.name.casefold() == '_pilipala-check' for p in self.roots) or not self.storage or
                 not re.fullmatch(r'http://127\.0\.0\.1:9003/d/.+/', self.prefix) or not self.cfg['jellyfin_key']):
             raise ValueError('请检查存储、目录、回环前缀与入库密钥')
         with closing(self.database()) as db:
+            db.execute(alert.TABLE)
+            intake.install(db)
             db.execute(TRACKS)
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS work(path TEXT PRIMARY KEY, src TEXT, size INTEGER, due INTEGER,
@@ -104,7 +110,7 @@ class Pilipala(_PluginBase):
 
     def video(self, path):
         return (valid(path) and path.suffix.lower() in set(settings.RMT_MEDIAEXT) - {'.strm'}
-                and (path.is_relative_to(self.movies) or path.is_relative_to(self.shows)))
+                and any(path.is_relative_to(root) for root in self.roots))
 
     @eventmanager.register(EventType.TransferComplete)
     def transferred(self, event):
@@ -124,14 +130,25 @@ class Pilipala(_PluginBase):
             return
         src = FileItem.model_validate(data.get('fileitem') or info.fileitem)
         origin = Path(src.path or '')
-        if src.storage != self.storage or not valid(origin) or not origin.is_relative_to(self.inbox):
+        if src.storage != self.storage or not intake.incoming_name(origin) or not origin.is_relative_to(self.inbox):
             return
         with closing(self.database()) as db:
+            if not intake.receipt(db, src, dest):
+                return
             db.execute("""INSERT INTO work(path,src,size,due,warm) VALUES(?,?,?,?,1)
                           ON CONFLICT(path) DO UPDATE SET src=excluded.src,size=excluded.size,
                           warm=CASE WHEN src IS NULL AND signature IS NULL THEN 1 ELSE warm END,
                           due=coalesce(due,excluded.due),rev=rev+1""",
                        (dest.path, str(origin), src.size or dest.size, int(time()) + 60))
+
+    @eventmanager.register(ChainEventType.TransferRename)
+    def rename(self, event):
+        if self.enabled:
+            intake.rename(self, event.event_data)
+
+    @eventmanager.register(EventType.TransferFailed)
+    def failed(self, event):
+        alert.failed(self, event)
 
     def entries(self, folder):
         if folder not in self.cache:
@@ -156,6 +173,7 @@ class Pilipala(_PluginBase):
     def reconcile(self):
         if self.enabled:
             with closing(self.database()) as db:
+                alert.retry(db)
                 db.executescript('''BEGIN IMMEDIATE;
                     UPDATE work SET warm=1 WHERE warm=2;
                     UPDATE control SET scan=scan+1;
@@ -164,9 +182,9 @@ class Pilipala(_PluginBase):
 
     def scan(self, db):
         established, = db.execute("SELECT established FROM control").fetchone()
-        for root in (self.movies, self.shows):
+        for root in self.roots:
             for path, item in self.walk(root):
-                if self.video(path):
+                if self.video(path) and intake.scannable(db, path, not established and root in (self.movies, self.shows)):
                     db.execute("""INSERT INTO work(path,size,due,warm) VALUES(?,?,0,?)
                                ON CONFLICT(path) DO UPDATE SET due=coalesce(due,0),misses=0""", (str(path), item.size, established))
 
@@ -177,6 +195,10 @@ class Pilipala(_PluginBase):
         result = defaultdict(list)
         if subs:
             history = [(Path(r[0]), Path(r[1]), None) for r in db.execute('SELECT coalesce(src,path),path FROM work')]
+            # Unapproved remote editions still make a subtitle match ambiguous.
+            if full:
+                history.extend((path, path, None) for entries in self.cache.values()
+                               for path, item in entries.items() if item.type == 'file' and self.video(path))
             page = 1
             while True:
                 rows = list_transfer_history({'status': True}, {'page': page, 'count': 200})
@@ -216,7 +238,7 @@ class Pilipala(_PluginBase):
         local = self.local(path)
         # OpenList caches each parent separately, including a newly created season.
         for parent in reversed(path.parents):
-            if parent.is_relative_to(self.movies) or parent.is_relative_to(self.shows):
+            if any(parent.is_relative_to(root) for root in self.roots):
                 self.entries(parent)
         folder = self.entries(path.parent)
         video = folder.get(path)
@@ -297,6 +319,7 @@ class Pilipala(_PluginBase):
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 return
+            alert.flush(self, db)
             full, retry = db.execute('SELECT scan,retry FROM control').fetchone()
             if time() < retry:
                 return
@@ -328,8 +351,13 @@ class Pilipala(_PluginBase):
             finally:
                 self.cache.clear()
 
+    def collect(self):
+        intake.round(self)
+
     def get_service(self):
-        return [{'id': 'PilipalaQueue', 'name': '直放入库待办',
+        return [{'id': 'PilipalaIntake', 'name': '直放取件',
+                 'trigger': CronTrigger(minute='*/5', second=35, timezone=settings.TZ), 'func': self.collect},
+                {'id': 'PilipalaQueue', 'name': '直放入库待办',
                  'trigger': CronTrigger(second=10, timezone=settings.TZ), 'func': self.tick},
                 {'id': 'PilipalaCheck', 'name': '直放库对账',
                  'trigger': CronTrigger(hour=3, minute=20, timezone=settings.TZ), 'func': self.reconcile}]
@@ -343,8 +371,13 @@ class Pilipala(_PluginBase):
     def stop_service(self):
         self.enabled = False
 
+    @staticmethod
+    def get_render_mode():
+        return 'vue', 'dist/assets'
+
     def get_page(self):
-        return []
+        from . import page
+        return page.get_page(self)
 
     def _accept(self, move):
         if self.enabled:
@@ -365,5 +398,6 @@ class Pilipala(_PluginBase):
         return self._accept(True)
 
     def get_api(self):
+        from . import page
         return [{'path': '/check', 'endpoint': self.check_sample, 'methods': ['POST']},
-                {'path': '/roundtrip', 'endpoint': self.move_sample, 'methods': ['POST']}]
+                {'path': '/roundtrip', 'endpoint': self.move_sample, 'methods': ['POST']}] + page.get_api(self)
