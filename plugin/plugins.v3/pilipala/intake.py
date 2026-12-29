@@ -273,8 +273,7 @@ def _settle(app, db, cloud, key):
     if (row['confirmed'] != 1 or src in source or src.with_name(dst.name) in source or not item
             or item.type != 'file' or item.size != size or (fid and item.fileid != fid)
             or sum(_key(p.with_suffix('')) == _key(dst.with_suffix('')) for p in target) != 1):
-        db.execute("UPDATE intake SET status='uncertain',reason='移动结果未核实，禁止重提。' WHERE id=?", (key,))
-        alert.hold(db, key)
+        _hold(db, key, '移动结果未核实，禁止重提。')
         return False
     if plan['action'] == 'extra':
         parent = _parent_item(app, db, dst, plan)
@@ -295,11 +294,16 @@ def _settle(app, db, cloud, key):
     return True
 
 
-def _hold(db, key, reason):
-    db.execute("""UPDATE intake SET reason=?,preview_id=NULL,
-        status=CASE WHEN status IN ('moving','uncertain') THEN 'uncertain' ELSE 'hold' END,
-        slot=CASE WHEN status IN ('moving','uncertain') THEN slot END WHERE id=?""", (reason, key))
-    alert.hold(db, key)
+def _hold(db, key, reason, *, retry=False):
+    # The connection autocommits. Enqueue the opaque review ID before publishing the state change.
+    with db:
+        db.execute('BEGIN IMMEDIATE')
+        changed = db.execute("""UPDATE intake SET reason=?,preview_id=NULL,
+            status=CASE WHEN status IN ('moving','uncertain') THEN 'uncertain' ELSE ? END,
+            slot=CASE WHEN status IN ('moving','uncertain') THEN slot END WHERE id=?""",
+            (reason, 'retry' if retry else 'hold', key))
+        if changed.rowcount:
+            alert.hold(db, key)
 
 
 def _submit(app, db, cloud, row, plan, package, *, preview=False, memory=None, actor=None, current=()):
@@ -482,8 +486,9 @@ def _pending(db, store):
 
 
 def _run(app, db, cloud):
-    db.execute("""UPDATE intake SET status='hold',reason='预览中断，请重新核对。',slot=NULL
-                  WHERE status='preview' AND storage=?""", (app.storage,))
+    interrupted = db.execute("SELECT id FROM intake WHERE status='preview' AND storage=?", (app.storage,)).fetchall()
+    for key, in interrupted:
+        _hold(db, key, '预览中断，请重新核对。')
     blocked = set()
     for row in _pending(db, app.storage):
         _settle(app, db, cloud, row['id'])
@@ -507,9 +512,8 @@ def _run(app, db, cloud):
         if delay:
             db.execute('UPDATE control SET retry=?', (time()+delay,))
             for row in waiting.values():
-                db.execute("UPDATE intake SET status='retry',reason=? WHERE id=?",
-                           (evidence[str(Path(row['src']).relative_to(app.inbox))]['error'], row['id']))
-                alert.hold(db, row['id'])
+                reason = evidence[str(Path(row['src']).relative_to(app.inbox))]['error']
+                _hold(db, row['id'], reason, retry=True)
             return
         for v in verdicts:
             if v.path not in waiting:
