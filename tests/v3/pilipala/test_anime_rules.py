@@ -607,3 +607,93 @@ def test_bonus_folders_and_technical_tags():
     for name in ("全集", "01_12全集", "S01E01_12全集", "01+12全集", "01&12全集", "01.12全集"):
         assert run(f"云灯环线/Season 01/{name}.mkv").action == "hold"
     assert run("云灯环线 第一季 全集/01.mkv").episodes == (1,)
+
+
+def fourth_blind_cases():
+    a = tv(11, "群青信号", 2019, [4, 12, 12, 11], ["Gunjou Signal", "Ultramarine Signal"])
+    a["season_years"] = {"1": 2019, "2": 2021, "3": 2024}
+    a2 = tv(12, "群青信号 外传", 2022, [0, 8], ["Gunjou Signal Gaiden"])
+    m = dict(movie(13, "群青信号", 2023), aliases=["Gunjou Signal Movie"])
+    l = tv(14, "万界行者", 2017, [2, 400], ["Wan Jie"], country="CN")
+    n = tv(15, "3月的雨", 2025, [0, 22], ["March Rain"])
+    z = tv(16, "2.5次元的房间", 2025, [0, 24], ["2.5D Room"])
+    return [
+        ("[X] Gunjou Signal S3 - 04 [1080p].mkv", [a], "S3E4"),
+        ("[X] Gunjou Signal 3rd Season - 04 [1080p].mkv", [a], "S3E4/hold"),
+        ("[X] Gunjou Signal Season 3 [04].mkv", [a], "S3E4"),
+        ("[X] 群青信号 第三季 04.mkv", [a], "S3E4"),
+        ("[X] 群青信号 第3期 - 04.mkv", [a], "S3E4/hold"),
+        ("[X] 群青信号 III - 04.mkv", [a], "hold/S3E4"),
+        ("[X] 群青信号 S3 - 28.mkv", [a], "hold"),
+        ("[X] 群青信号 S03E12.mkv", [a], "hold"),
+        ("群青信号.2021.S02E01.1080p.mkv", [a], "S2E1"),
+        ("群青信号.2024.S02E01.1080p.mkv", [a], "hold/S2E1"),
+        ("[X] 群青信号 外传 - 03.mkv", [a, a2], "12:S1E3"),
+        ("[X] 群青信号 外传 S01E03.mkv", [a, a2], "12:S1E3"),
+        ("[X] 群青信号 S01E03.mkv", [a, a2], "11:S1E3"),
+        ("[X] Gunjou Signal Gaiden [03][1080p].mkv", [a, a2], "12:S1E3"),
+        ("群青信号 (2023) 1080p.mkv", [a, m], "movie/hold"),
+        ("群青信号 剧场版 [1080p].mkv", [a, m], "movie/hold"),
+        ("群青信号 S00E03.mkv", [a], "S0E3"),
+        ("群青信号 S00E09.mkv", [a], "hold"),
+        ("群青信号/S2/特典/NCED1.mkv", [a], "extra/hold"),
+        ("群青信号/S2/05.mkv", [a], "S2E5"),
+        ("群青信号/第二季/05.mkv", [a], "S2E5"),
+        ("群青信号 S01-S03/S2/05.mkv", [a], "S2E5/hold"),
+        ("群青信号/S2/S03E05.mkv", [a], "hold/S3E5"),
+        ("万界行者 第365话.mp4", [l], "S1E365"),
+        ("万界行者 365 [4K 60fps].mp4", [l], "S1E365"),
+        ("万界行者 第365-366话.mp4", [l], "S1E365-366/hold"),
+        ("万界行者 1080.mp4", [l], "hold"),
+        ("万界行者 第二季 05.mp4", [l], "hold"),
+        ("万界行者 年番 05.mp4", [l], "S1E5/hold"),
+        ("3月的雨 07.mkv", [n], "S1E7"),
+        ("[X] 3月的雨 - 07 [1080p].mkv", [n], "S1E7"),
+        ("March.Rain.S01E07.mkv", [n], "S1E7"),
+        ("3月的雨 第7话 7月7日.mkv", [n], "S1E7"),
+        ("[X] 2.5次元的房间 - 11 [1080p].mkv", [z], "S1E11"),
+        ("2.5次元的房间 11.mkv", [z], "S1E11"),
+        ("2.5D Room [11][WEB].mkv", [z], "S1E11"),
+        ("[X] 群青信号 S02E05 OVA付き.mkv", [a], "S2E5/hold"),
+        ("[X] 群青信号 S02E05.5.mkv", [a], "hold"),
+        ("[X] 群青信号 S02 SP1.mkv", [a], "hold"),
+        ("[X] 群青信号 S02E13 (OVA).mkv", [a], "hold"),
+    ]
+
+
+def test_title_containment():
+    cases = fourth_blind_cases()
+    assert len(cases) == 40
+    for path, candidates, options in cases:
+        row = run(path, candidates)
+        result = "S" + outcome(row).replace(":", "E") if row.action == "episode" else row.action
+        assert row == run(path, candidates[::-1])
+        assert {result, f"{row.media_id}:{result}"} & set(options.split("/")), (path, options, row)
+
+    short = tv(41, "晴海 信标", 2020, [0, 12], ["Sunny Harbor", "晴港", "Azure Beacon"])
+    long = tv(42, "晴海 信标 外传", 2024, [0, 12], ["Sunny Harbor Letters", "晴港 小传", "Azure Beacon, Waves"])
+    for title, identity in (("晴海 信标 外传", 42), ("晴港 小传", 42), ("Sunny Harbor Letters", 42),
+                            ("AZURE BEACON, WAVES", 42), ("晴海 信标 外传 (2024)", 42),
+                            ("晴海 信标", 41), ("晴港", 41), ("Sunny Harbor", 41)):
+        for candidates in ([short, long], [long, short]):
+            v = run(f"[组] {title} S01E03.mkv", candidates)
+            assert v.action == "episode" and v.media_id == identity and v.episodes == (3,), (title, v)
+    crossing = tv(43, "信标 外传", 2023, [0, 20])
+    for title, candidates in (
+        ("晴海 信标", [short, dict(short, media_id=44, year=2021)]),
+        ("晴海 信标", [short, movie(45, short["title"], 2020)]),
+        ("晴海 信标 外传", [short, crossing]),
+        ("晴海 信标 外传 (2020)", [short, long]),
+        ("晴海 信标 外传 [tmdbid=41]", [short, long]),
+        ("晴海 信标-外传", [short, long]),
+        ("晴港-短篇", [short, dict(long, title="晴港短篇")]),
+        ("Sunny Harbor.Letters", [short, long]),
+        ("Sunny Harbor!Letters", [short, long]),
+        ("Azure Beacon Waves", [short, long]),
+        ("Azure Beacon: Waves", [short, long]),
+        ("晴海 信标/晴港 小传", [short, long]),
+        ("晴海 信标 外传", [short, long, dict(long, media_id=46)]),
+    ):
+        for items in (candidates, candidates[::-1]):
+            v = run(f"{title} S01E03.mkv", items)
+            assert v.action == "hold" and not v.dest, (title, v)

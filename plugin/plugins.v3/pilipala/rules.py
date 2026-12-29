@@ -124,17 +124,42 @@ def _purpose(text):
 
 def _title_text(stem, candidate):
     names = [candidate["title"], *candidate.get("aliases", [])]
-    patterns = set()
-    for name in names:
-        parts = [re.escape(x) for x in re.split(r"[\W_]+", _normal(name)) if x]
+    exact = {" ".join(_normal(name).split()) for name in names}
+    patterns = []
+    for name in sorted(exact, key=lambda n: (-len(n), n)):
+        parts = [re.escape(x) for x in re.findall(r"[a-z0-9]+|[^\W_]", name)]
         if parts:
-            patterns.add(r"[. _'’·:：-]*".join(parts))
-    if not patterns:
-        return None
-    choice = "|".join(sorted(patterns, key=lambda p: (-len(p), p)))
-    pattern = r"(?<![^\W_])(?:" + choice + r")(?=[\W_]|$|第|s\d{1,3}e\d)"
-    value, hits = re.subn(pattern, lambda m: " " * len(m[0]), stem)
-    return value if hits else None
+            patterns.append(r"\s+".join(map(re.escape, name.split())))
+            patterns.append(r"(?:[^\w/]|_)*".join(parts))
+    spans = {}
+
+    def mark(match):
+        spans[match.span()] = " ".join(match[0].split()) in exact
+        return _blank(match)
+
+    if patterns:
+        pattern = r"(?<![^\W_])(?:" + "|".join(patterns) + r")(?=[\W_]|$|第|s\d{1,3}e\d)"
+        stem = re.sub(pattern, mark, stem)
+    return stem, spans
+
+
+def _encloses(spans, other):
+    if tuple(spans) == other:
+        return True  # Identical title evidence still needs a distinguishing year or ID.
+    for a, b in other:
+        if not any(literal and start <= a and b <= end and (start, end) != (a, b)
+                   for (start, end), literal in spans.items()):
+            return False
+    return True
+
+
+def _titles(stem, candidates, override):
+    """A literal enclosing title may disambiguate a suffix. Never fall back after a year conflict."""
+    matches = [(c, *_title_text(stem, c)) for c in candidates]
+    ranges = {tuple(spans) for _, _, spans in matches if spans}
+    for candidate, text, spans in matches:
+        if override or (spans and all(_encloses(spans, other) for other in ranges)):
+            yield candidate, text
 
 
 _ID = re.compile(r"(?<![a-z])tmdb(?:id)?[ =_-]+(\d+)\b")
@@ -184,16 +209,13 @@ def _choose(stem, entry, override):
     tags = set(map(int, _ID.findall(stem)))
     _require(len(tags) <= 1, "作品编号冲突。")
     found = []
-    for candidate in entry["candidates"]:
+    for candidate, text in _titles(stem, entry["candidates"], override):
         kind, mid = _identity(candidate)
         if (tags and mid not in tags) or (override and mid != override["media_id"]):
             continue
         if override and override["kind"] != "extra" and kind != override["kind"]:
             continue
-        text = _title_text(stem, candidate)
-        if text is None and not override:
-            continue
-        text = _ID.sub(lambda m: " " * len(m[0]), text if text is not None else stem)
+        text = _ID.sub(_blank, text)
         season = _season(text)
         years = set(map(int, _YEAR.findall(text)))
         allowed = {candidate["year"], candidate.get("season_years", {}).get(str(season))}
@@ -482,7 +504,7 @@ def _video(path, stem, ext, entry, memory):
              "剧场版须核对独立电影条目。")
     release = _release(stem, text)
     if not override and season is None and not entry.get("group") and re.search(r"[\u3400-\u9fff]篇(?![\u3400-\u9fff])", stem):
-        _require(_title_text(stem, {"title": title}) or
+        _require(_title_text(stem, {"title": title})[1] or
                  _remembered(memory, _scope(candidate, release, ext), release.keys, _index(candidate)),
                  "篇章别名缺少对应季的依据。")
     season, episodes = _resolve(candidate, entry, release, text, season, memory, ext)
