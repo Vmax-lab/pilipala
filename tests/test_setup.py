@@ -7,6 +7,7 @@ from unittest import TestCase, main
 from unittest.mock import patch
 from urllib.parse import urlsplit, parse_qsl
 import json
+import os
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'deploy'))
@@ -328,6 +329,51 @@ class Installation(TestCase):
     def test_plugin_update_triggers_read_back(self):
         self.ignore_triggers = True
         self.invoke(False)
+        self.assertNotIn('Directories', self.settings)
+
+    def test_alert_rotation_and_initial_key_use_one_verified_write(self):
+        url = 'https://example.invalid/notify?key=' + SECRET
+        original = self.file.stat()
+        with patch.dict(os.environ, MEDIA_ALERT_URL=url, ALERT_FORMAT='text'), \
+                patch.object(os, 'pwrite', wraps=os.pwrite) as write:
+            self.invoke()
+            write.assert_called_once()
+            self.assertEqual(write.call_args.args[2], 0)
+            first = json.loads(self.file.read_bytes())
+            self.assertEqual((first['jellyfin_key'], first['alert_url'], first['alert_format']), (KEY, url, 'text'))
+            length = self.file.stat().st_size
+            self.invoke()
+            write.assert_called_once()
+            os.environ.update(MEDIA_ALERT_URL='https://example.invalid/n', ALERT_FORMAT='json')
+            self.invoke()
+            self.assertEqual(write.call_count, 2)
+            data = self.file.read_bytes()
+            self.assertEqual(data, write.call_args.args[1])
+            self.assertEqual(len(data), length)
+            self.assertNotIn(SECRET.encode(), data)
+            self.assertEqual(json.loads(data), dict(first, alert_url='https://example.invalid/n', alert_format='json'))
+            self.assertEqual(self.file.stat().st_ino, original.st_ino)
+            self.assertEqual(self.file.stat().st_mode, original.st_mode)
+            os.environ.pop('ALERT_FORMAT')
+            self.invoke()
+            current = json.loads(self.file.read_bytes())
+            self.assertFalse({'alert_url', 'alert_format'} & current.keys())
+            self.assertTrue(self.plugin['enabled'])
+
+    def test_invalid_optional_alert_settings_do_not_prevent_intake(self):
+        for url, fmt in (('https://', 'text'), ('http://example.invalid/path', 'text'),
+                         ('https://user@example.invalid/path', 'text'), ('https://example.invalid/n', 'xml')):
+            with patch.dict(os.environ, MEDIA_ALERT_URL=url, ALERT_FORMAT=fmt):
+                self.invoke()
+                self.assertFalse({'alert_url', 'alert_format'} & json.loads(self.file.read_bytes()).keys())
+                self.assertTrue(self.plugin['enabled'])
+
+    def test_plugin_file_short_write_or_changed_readback_stops_setup(self):
+        with patch.object(os, 'pwrite', return_value=1):
+            self.invoke(False)
+        self.assertNotIn('Directories', self.settings)
+        with patch.object(os, 'pread', return_value=b'{}'):
+            self.invoke(False)
         self.assertNotIn('Directories', self.settings)
 
     def test_private_output_required(self):

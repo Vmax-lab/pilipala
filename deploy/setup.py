@@ -1,9 +1,9 @@
-"""Configure the three loopback services on an isolated host. Read secrets from stdin."""
+"""Configure loopback services using stdin and optional alert settings from the environment."""
 from contextlib import closing
 from http.client import HTTPConnection, HTTPException
 from pathlib import Path
 from time import sleep
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 import fcntl
 import json
 import os
@@ -200,6 +200,33 @@ def configure_mp(mp, ol, lib):
     setting('Directories', lambda old: add(old, rules, 'name'))
 
 
+def save_plugin(output, lib):
+    # Keep the single-file bind mount readable throughout the update.
+    fd = output.fileno()
+    data = (json.dumps(lib, ensure_ascii=False, indent=2) + '\n').encode()
+    data = data.ljust(os.fstat(fd).st_size)
+    require(os.pwrite(fd, data, 0) == len(data), '入库配置写入不完整')
+    os.fsync(fd)
+    require(os.pread(fd, len(data) + 1, 0) == data, '入库配置回读不符')
+
+
+def configure_alerts(lib):
+    url, fmt = os.getenv('MEDIA_ALERT_URL', ''), os.getenv('ALERT_FORMAT')
+    previous = lib.copy()
+    try:
+        target = urlsplit(url)
+        valid = (target.scheme == 'https' and target.hostname and target.username is None
+                 and not target.fragment and not any(c.isspace() for c in url))
+    except ValueError:
+        valid = False
+    if valid and fmt in ('json', 'text'):
+        lib.update(alert_url=url, alert_format=fmt)
+    else:
+        lib.pop('alert_url', None)
+        lib.pop('alert_format', None)
+    return lib != previous
+
+
 def jellyfin(cfg, lib, output):
     auth = 'MediaBrowser Client="Pilipala", Device="Setup", DeviceId="pilipala-setup", Version="1"'
 
@@ -238,12 +265,10 @@ def jellyfin(cfg, lib, output):
             (fresh or tokens[0] == key), '入库专用密钥不唯一或不匹配')
     if fresh:
         lib['jellyfin_key'] = tokens[0]
-        # MoviePilot holds a single-file bind mount. Keep the inode, write only under lock.
-        output.seek(0)
-        json.dump(lib, output, ensure_ascii=False, indent=2)
-        output.truncate()
-        output.flush()
-        os.fsync(output.fileno())
+    alerts_changed = configure_alerts(lib)
+    if fresh or alerts_changed:
+        save_plugin(output, lib)
+    if fresh:
         jf('/Sessions/Logout', {})
     return authorized(tokens[0])
 
