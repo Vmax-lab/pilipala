@@ -69,6 +69,12 @@ _MARKERS = (
 )
 
 
+_FIELD_MARKERS = (
+    ("trailers", r"previews?|先行 *pv|宣[传傳]片|pv集"),
+    ("featurettes", r"ノンクレジット *(?:op|ed)|片[头頭尾]曲?"),
+    ("extras", r"bonus *videos?"),
+    ("unresolved", r"(?:映像)?特典(?:映像|动画|動画)?|pv *[+&] *cm|cm *[+&] *pv"),
+)
 _FRAMES = r"(?<!\d)\d{1,3}(?:\.\d+)?\s*(?:fps|帧|幀)(?![a-z0-9])"
 _TECH = re.compile(_FRAMES + r"|(?<![a-z0-9])(?:\d{3,4}[pi]|\d{3,5}x\d{3,5}|\d+bit|\d+min|4k|hd|"
                    r"web(?:[. _-]?dl|rip)?|bd(?:rip)?|blu[. _-]?ray|[hx]\.?26[45]|av1|hevc|avc|jp|"
@@ -76,10 +82,10 @@ _TECH = re.compile(_FRAMES + r"|(?<![a-z0-9])(?:\d{3,4}[pi]|\d{3,5}x\d{3,5}|\d+b
 _MARKED_NUMBER = r"(?: *(?:ep?)? *\d+s?(?: +\d+)?)?(?: *v\d+)?"
 
 
-def _marker(value):
+def _marker(value, field=False):
     value = re.sub(r"[(). _-]+", " ", _TECH.sub(" ", value)).strip()
     value = re.sub(r"^(?:剧场版|劇場版)\s*", "", value)
-    for label, pattern in _MARKERS:
+    for label, pattern in (_MARKERS + _FIELD_MARKERS if field else _MARKERS):
         if re.fullmatch(r"(?:" + pattern + ")" + _MARKED_NUMBER, value):
             return label
     return ""
@@ -88,7 +94,7 @@ def _marker(value):
 def _purpose(text):
     directory, _, leaf = text.rpartition("/")
     tags = re.findall(r"\[([^]]+)\]", leaf)
-    labels = [_marker(v) for v in tags + directory.split("/")]
+    labels = [_marker(v, field=True) for v in tags + directory.split("/")]
     # In [NCED_EP05], EP05 says which episode owns the ending.
     numbered = re.sub(r"\[([^]]+)\]", lambda m: _blank(m) if _marker(m[1]) else m[0], leaf)
     explicit = _EXPLICIT.search(numbered) or _CHAPTER.search(numbered)
@@ -474,6 +480,9 @@ def _video(path, stem, ext, entry, memory):
     name = path.rsplit("/", 1)[-1]
     title = candidate["title"]
     label = _purpose(text)
+    if label == "unresolved":
+        _require(override and override["kind"] == "extra", "特典或附加内容的用途待核。")
+        label = "extras"
     if label == "ignore":
         return Verdict(path, "ignore", "ignore", reason="菜单、广告或样片无需整理。")
     if label or (override and override["kind"] == "extra"):
@@ -544,6 +553,7 @@ def _one(file, facts, memory):
                 suffix == "zip" and _word(r"fonts?", stem)) or (
                 (suffix == "m2ts" or not entry.get("candidates")) and _purpose(stem) == "ignore"):
             return Verdict(path, "ignore", "ignore", reason="未完成或无需整理。")
+        _require(not {"bdmv", "video_ts"}.intersection(stem.split("/")[:-1]), "原盘目录不按单集处理。")
         _require(dot and suffix in {"mkv", "mp4", "m4v", "avi", "ts", "mov", "wmv", "flv", "webm"},
                  "原盘或未识别文件，请核对。")
         row = _video(path, stem, ext, entry, memory)

@@ -697,3 +697,19 @@ def test_title_containment():
         for items in (candidates, candidates[::-1]):
             v = run(f"{title} S01E03.mkv", items)
             assert v.action == "hold" and not v.dest, (title, v)
+
+
+def test_disc_directories_and_bonus_tags():
+    for token in ("特典映像", "映像特典", "BD特典", "BD特典映像", "特典映像 1080p", "Bonus Video",
+                  "ノンクレジットOP", "先行PV", "宣传片", "PV&CM", "PV集", "Preview", "片尾曲", "片头",
+                  "片頭曲", "ノンクレジットED", "PV+CM", "宣傳片", "Bonus Videos", "特典动画"):
+        for name in (f"云灯环线 S01E03 [{token}].mkv", f"云灯环线/Season 01/{token}/03.mkv"):
+            v = run(name, mp=dict(A, season=1, episodes=[3]))
+            assert v.action in {"hold", "extra"} and not v.episodes, (name, v)
+    for folder in ("BDMV/STREAM/00001.ts", "BDMV/STREAM/00001.mkv", "BDMV/BACKUP/01.mkv",
+                   "VIDEO_TS/01.mkv", "bDmV/stream/00001.m2ts", "video_ts/01.mp4"):
+        v = run("云灯环线/Season 01/" + folder, mp=dict(A, season=1, episodes=[1]))
+        assert v.action == "hold" and not v.dest, v
+    for title in ("特典はいりません", "The Trailer Park", "PVを撮る", "片尾曲之谜", "My Preview Story"):
+        assert run(f"[BDMV] 云灯环线 S01E03 {title}.mkv").episodes == (3,)
+    assert run("云灯环线 S00E07 OVA.mkv").episodes == (7,)
