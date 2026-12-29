@@ -343,10 +343,17 @@ def _settle(app, db, cloud, key):
     return True
 
 
-def _hold(db, key, reason, *, retry=False):
+def _hold(db, key, reason, *, retry=False, renamed=None):
     # The connection autocommits. Enqueue the opaque review ID before publishing the state change.
     with db:
         db.execute('BEGIN IMMEDIATE')
+        if renamed:
+            # Transfer the unresolved name, never the old confirmation or sibling approvals.
+            db.execute("""UPDATE intake SET original_src=NULL,selection=NULL,memory=NULL,followups=NULL
+                          WHERE id=?""", (renamed['id'],))
+            db.execute("""UPDATE intake SET original_src=?,evidence=?,plan=NULL,actor=NULL,selection=NULL,
+                          memory=NULL,followups=NULL WHERE id=?""",
+                       (renamed['original_src'], renamed['evidence'], key))
         changed = db.execute("""UPDATE intake SET reason=?,preview_id=NULL,
             status=CASE WHEN status IN ('moving','uncertain') THEN 'uncertain' ELSE ? END,
             slot=CASE WHEN status IN ('moving','uncertain') THEN slot END WHERE id=?""",
@@ -581,6 +588,13 @@ def _observe(app, db, package, blocked):
                    VALUES(?,?,?,?,?,'waiting')""", (*identity, uuid4().hex, time()))
         row = db.execute('SELECT * FROM intake WHERE storage=? AND src=? AND stamp=?', identity).fetchone()
         if row['status'] in ('waiting', 'gone', 'retry'):
+            # A plugin-generated name is not evidence for a replacement, even after a gap.
+            renamed = db.execute("""SELECT id,original_src,evidence FROM intake
+                                  WHERE storage=? AND src=? AND status='gone' AND original_src IS NOT NULL""",
+                                 identity[:2]).fetchone()
+            if renamed:
+                _hold(db, row['id'], '改名后文件有变化，请核对是不是同一份', renamed=renamed)
+                continue
             if row['bundle'] != bundle or row['status'] == 'gone':
                 stable = False
                 db.execute("UPDATE intake SET bundle=?,status='waiting' WHERE id=?", (bundle, row['id']))
@@ -597,7 +611,8 @@ def _related(app, db, cloud, packages, anchor, memory, *, approved=None):
     """Calculate the other eligible holds in this release. Never authorize a whole folder."""
     rules = _rules()
     groups = defaultdict(dict)
-    for row in db.execute("SELECT * FROM intake WHERE storage=? AND status='hold' AND id<>? ORDER BY src",
+    for row in db.execute("""SELECT * FROM intake WHERE storage=? AND status='hold' AND id<>?
+                             AND original_src IS NULL ORDER BY src""",
                           (app.storage, anchor['id'])):
         if approved is not None and row['id'] not in approved:
             continue

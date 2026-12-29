@@ -912,8 +912,8 @@ def season_batch(count=12, loose=False):
                     reply['state'] = 'accepted'
                 else:
                     assert target not in cloud.files
-                    cloud.files.pop(src)
-                    cloud.files[target] = item(target)
+                    moved = cloud.files.pop(src)
+                    cloud.files[target] = moved.model_copy(update=dict(path=target, name=Path(target).name))
                     reply['state'] = 'completed'
             return dict(success=True, data=dict(items=[reply]))
 
@@ -1077,3 +1077,99 @@ def test_intake_regular_number_does_not_make_special_rememberable():
         intake.round(app)
         row, = intake.held(app)
         assert row['status'] == 'hold' and row['rememberable'] is False
+
+
+@contextmanager
+def renamed_hold(change, remember=True):
+    with season_batch(count=5) as (app, cloud, args):
+        args = (*args[:-1], remember)
+        preview = intake.correct(*args, actor='admin')
+        assert preview['ok']
+        manual = intake._manual
+
+        def replace_during_preview(body):
+            reply = manual(body)
+            src = body['fileitem']['path']
+            if body['preview'] and src in cloud.renamed:
+                if change == 'size':
+                    cloud.files[src].size = 1777
+                elif change == 'time':
+                    cloud.files[src].modify_time += 1
+                elif change == 'id':
+                    cloud.files[src].fileid = 'other'
+                else:
+                    reply['data']['items'][0]['target'] += '.changed'
+            return reply
+
+        with patch.object(intake, '_manual', replace_during_preview):
+            result = intake.correct(*args, actor='admin', confirm=preview['preview_id'])
+        assert not result['ok'] and not cloud.commits
+        current, = cloud.renamed
+        assert 'S02E05' in current
+        if change == 'missing':
+            saved = cloud.files.pop(current)
+            intake.round(app)
+            assert not any(row['path'] == current[4:] for row in intake.held(app))
+            cloud.files[current] = saved
+        app.init_plugin({'enabled': True})
+        for _ in range(3):
+            intake.round(app)
+        assert not cloud.commits and current in cloud.files, (change, cloud.commits)
+        assert not intake.memories(app)
+        with closing(app.database()) as db:
+            assert not db.execute('SELECT * FROM work').fetchone()
+            assert not db.execute("SELECT 1 FROM intake WHERE original_src IS NOT NULL AND "
+                                  "(preview_id IS NOT NULL OR memory IS NOT NULL OR followups IS NOT NULL)").fetchone()
+        row, = [row for row in intake.held(app) if row['path'] == current[4:]]
+        assert row['status'] == 'hold' and row['reason'] == '改名后文件有变化，请核对是不是同一份'
+        assert row['original_path'] == cloud.name(29)[4:] and row['number'] == '29' and not row['rememberable']
+        assert not intake.correct(*args, actor='admin', confirm=preview['preview_id'])['ok']
+        yield app, cloud, row, current
+
+
+def test_intake_renamed_replacements_stay_held_across_rounds_and_restart():
+    for change in ('size', 'time', 'missing', 'id'):
+        with renamed_hold(change) as (app, cloud, row, current):
+            args = (app, row['item_id'], 91, 'episode', 2, [5], False)
+            first = intake.correct(*args, actor='admin')
+            assert first['ok'], first
+            cloud.files[current].modify_time += 2
+            intake.round(app)
+            assert not intake.correct(*args, actor='admin', confirm=first['preview_id'])['ok']
+            assert not cloud.commits and not intake.memories(app)
+
+
+def test_intake_renamed_replacement_needs_new_confirmation():
+    with renamed_hold('size', remember=False) as (app, cloud, row, current):
+        args = (app, row['item_id'], 91, 'episode', 2, [5], False)
+        preview = intake.correct(*args, actor='admin')
+        assert preview['ok'] and not cloud.commits
+        result = intake.correct(*args, actor='admin', confirm=preview['preview_id'])
+        assert result['status'] == 'done' and cloud.commits == [5], result
+        assert current not in cloud.files and not intake.memories(app)
+        intake.round(app)
+        assert cloud.commits == [5] and all(r['path'] != current[4:] for r in intake.held(app))
+
+
+def test_intake_renamed_replacement_ignore_releases_path():
+    with renamed_hold('time') as (app, cloud, row, current):
+        args = (app, row['item_id'], 0, 'ignore', None, [], False)
+        preview = intake.correct(*args, actor='admin')
+        assert preview['ok']
+        assert intake.correct(*args, actor='admin', confirm=preview['preview_id'])['status'] == 'ignored'
+        intake.round(app)
+        assert current in cloud.files and not cloud.commits
+        cloud.files[current].modify_time += 2
+        intake.round(app)
+        intake.round(app)
+        assert cloud.commits == [5]
+
+
+def test_intake_renamed_replacement_does_not_block_unrelated_episode():
+    with renamed_hold('missing') as (app, cloud, row, current):
+        other = str(Path(current).with_name('Demo S02E08.mkv'))
+        cloud.files[other] = item(other)
+        intake.round(app)
+        intake.round(app)
+        assert cloud.commits == [8] and current in cloud.files
+        assert any(r['item_id'] == row['item_id'] for r in intake.held(app))
