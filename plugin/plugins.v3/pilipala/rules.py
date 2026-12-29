@@ -2,6 +2,7 @@
 import re
 import unicodedata
 from collections import defaultdict
+from datetime import date
 from typing import NamedTuple, Optional
 
 
@@ -211,7 +212,8 @@ def _identity(c):
 
 
 def _choose(stem, entry, override):
-    _require(not entry.get("error"), "上游资料未取全，请稍后再核。")
+    _require(not entry.get("retry") and (not entry.get("error") or override),
+             "上游资料未取全或同名候选过多，请核对。")
     tags = set(map(int, _ID.findall(stem)))
     _require(len(tags) <= 1, "作品编号冲突。")
     found = []
@@ -367,19 +369,61 @@ def _scope(c, release, extension):
     return [c["kind"], c["media_id"], c["year"], release.pattern, extension]
 
 
-def _remembered(memory, scope, keys, index):
+def _single(release):
+    return (not release.local and len(release.keys) == 1 and release.keys[0].isdecimal()
+            and int(release.keys[0]) > 0)
+
+
+def _date(value):
+    try:
+        result = date.fromisoformat(value)
+        _require(result.isoformat() == value, "播出日期或核对日期不完整。")
+        return result
+    except (TypeError, ValueError):
+        raise _Hold("播出日期或核对日期不完整。") from None
+
+
+def _remembered(memory, candidate, entry, release, ext):
+    if not _single(release):
+        return None
+    scope = _scope(candidate, release, ext)
     choices = set()
     for rule in memory:
         if rule["scope"] != scope:
             continue
-        row = rule["mapping"].get("-".join(keys))
-        if row is None:
-            continue
-        pair = _by_id(row["ids"], index)
-        _require([pair[0], list(pair[1])] == row["target"], "已记住的原单集或季集变了。")
-        choices.add(pair)
-    _require(len(choices) <= 1, "已记住的发行范围存在冲突。")
+        season, offset = rule["season"], rule["offset"]
+        known = rule["ids"]
+        _require(_int(season) and type(offset) is int and _int(rule["number"])
+                 and str(rule["number"] - offset) in known, "记忆里的原号或季集缺失。")
+        table = candidate["seasons"].get(str(season), {})
+        _require(all(_int(i) and table.get(n) == i for n, i in known.items()),
+                 "已记住的季表调换或移除了单集。")
+        episode = int(release.keys[0]) - offset
+        _require(episode > 0 and str(episode) in table, "按已记编法计算的集号不在这一季。")
+        info = candidate.get("episode_details", {}).get(str(season), {}).get(str(episode), {})
+        _require((_date(info.get("date")) - _date(entry.get("today"))).days <= 1,
+                 "按已记编法对应的集尚未播出，请核对是否有插播。")
+        choices.add((season, (episode,)))
+    _require(len(choices) <= 1, "已有编法对这条来件的季集判断冲突。")
     return next(iter(choices), None)
+
+
+def _continuous(seasons, episodes):
+    # A global number is unambiguous only if every regular season shares a gapless sequence.
+    regular = {int(s): table for s, table in seasons.items() if s != "0"}
+    if set(regular) == {1}:
+        return 1
+    _require(regular and len(episodes) == 1, "多季缺少明确的季号或映射。")
+    end, result = 0, None
+    for season, table in sorted(regular.items()):
+        numbers = [int(e) for e in table]
+        _require(season <= len(regular) and numbers and min(numbers) == end + 1
+                 and max(numbers) == end + len(numbers), "各季编号不连续，需确认对应季。")
+        end += len(numbers)
+        if str(episodes[0]) in table:
+            result = season
+    _require(result is not None, "连续季表里没有对应集。")
+    return result
 
 
 def _group(c, group, keys, index):
@@ -403,12 +447,14 @@ def _resolve(candidate, entry, release, text, season, memory, extension):
     keys, local, _ = release
     position = (entry.get("group") or {}).get("position")
     if position is not None:
-        _require(not keys and _int(position), "所选无编号集与文件集号冲突。")
+        exceptional = (keys == (entry["group"].get("number"),) and
+                       (keys[0] == "0" or not keys[0].isdecimal()))
+        _require(_int(position) and (not keys or exceptional), "所选特殊位置与文件集号冲突。")
         keys = (str(position),)
     _require(keys, "缺少可核对的集号。")
     if len(keys) == 2:
         _require(all(k.isdecimal() for k in keys) and int(keys[1]) == int(keys[0]) + 1, "发行区间不是相邻双集。")
-    confirmed = _remembered(memory, _scope(candidate, release, extension), keys, index)
+    confirmed = _remembered(memory, candidate, entry, release, extension)
     if entry.get("group") is not None:
         grouped = _group(candidate, entry["group"], keys, index)
         _require(confirmed is None or confirmed == grouped, "剧集组与已确认的发行映射冲突。")
@@ -428,9 +474,7 @@ def _resolve(candidate, entry, release, text, season, memory, extension):
     episodes = tuple(map(int, keys))
     mp = entry.get("mp")
     if season is None:
-        _require({s for s, table in candidate["seasons"].items() if s != "0" and table} == {"1"},
-                 "存在多季或缺少首季，发行号需确认对应季。")
-        season = 1
+        season = _continuous(candidate["seasons"], episodes)
     if mp and 16 not in candidate["genre_ids"]:
         _require(mp.get("season") in (None, season) and tuple(mp["episodes"]) == episodes,
                  "普通剧与整理器的识别结果不一致。")
@@ -514,7 +558,7 @@ def _video(path, stem, ext, entry, memory):
     release = _release(stem, text)
     if not override and season is None and not entry.get("group") and re.search(r"[\u3400-\u9fff]篇(?![\u3400-\u9fff])", stem):
         _require(_title_text(stem, {"title": title})[1] or
-                 _remembered(memory, _scope(candidate, release, ext), release.keys, _index(candidate)),
+                 _remembered(memory, candidate, entry, release, ext),
                  "篇章别名缺少对应季的依据。")
     season, episodes = _resolve(candidate, entry, release, text, season, memory, ext)
     label = _version(unicodedata.normalize("NFKC", path.rsplit(".", 1)[0]), text)
@@ -625,30 +669,76 @@ def judge(files: list[File], facts: dict, memory: list[dict]) -> list[Verdict]:
     return _unique([_one(file, facts, memory) for file in files])
 
 
-def memory_for(file: File, facts: dict, verdict: Verdict, mapping=None):
-    """Bind only the selected issuer and range. The caller activates it after verification."""
-    if verdict.action != "episode" or file.path != verdict.path:
+def _source(file, facts):
+    _safe(file.path, source=True)
+    source, ext = file.path.rsplit(".", 1)
+    stem = _normal(source)
+    entry = facts[file.path]
+    candidate, text, season = _choose(stem, entry, entry.get("correction"))
+    _require(candidate["kind"] == "episode" and not _purpose(text), "不是剧集。")
+    return candidate, _release(stem, text), ext, text, season
+
+
+def source_number(file: File, facts: dict) -> str:
+    try:
+        _, release, _, _, _ = _source(file, facts)
+        return "-".join(release.keys)
+    except (_Hold, KeyError, IndexError, ValueError, TypeError, AttributeError):
+        return ""
+
+
+def matches(file: File, facts: dict, rule: dict) -> bool:
+    """For the preview list only. judge still checks dates, IDs, collisions and conflicts."""
+    try:
+        candidate, release, ext, _, _ = _source(file, facts)
+        return _single(release) and rule["scope"] == _scope(candidate, release, ext)
+    except (_Hold, KeyError, IndexError, ValueError, TypeError, AttributeError):
+        return False
+
+
+def memory_for(file: File, facts: dict, verdict: Verdict):
+    """Snapshot the entire confirmed season. The caller activates it after verifying the move."""
+    if (verdict.action != "episode" or file.path != verdict.path or not _int(verdict.season)
+            or len(verdict.episodes) != 1):
         return None
     try:
         entry = facts[file.path]
-        if entry.get("late_version") or (entry.get("correction") or {}).get("accept_version"):
+        candidate, release, ext, text, season = _source(file, facts)
+        if (entry.get("late_version") or (entry.get("correction") or {}).get("accept_version")
+                or not _single(release) or season == 0 or re.search(_SPECIAL, _BUNDLE.sub("", text))):
             return None
-        source, ext = file.path.rsplit(".", 1)
-        stem = _normal(source)
-        candidate, text, _ = _choose(stem, entry, entry.get("correction"))
         _require(_identity(candidate) == (verdict.kind, verdict.media_id), "作品不符。")
-        release = _release(stem, text)
-        _require(release.keys and not release.local, "原始发行号不明确。")
-        index = _index(candidate)
-        key = "-".join(release.keys)
-        ids = _ids(candidate, verdict.season, verdict.episodes)
-        table = {key: ids} if mapping is None else mapping
-        _require(table.get(key) == ids, "记忆与本次选择不符。")
-        result = {}
-        for number, original in table.items():
-            _require(re.fullmatch(r"\d+(?:[.-]\d+)?", number) and isinstance(original, list), "映射格式无效。")
-            season, episodes = _by_id(original, index)
-            result[number] = {"ids": list(original), "target": [season, list(episodes)]}
-        return {"scope": _scope(candidate, release, ext), "mapping": result}
+        _index(candidate)
+        _ids(candidate, verdict.season, verdict.episodes)
+        number = int(release.keys[0])
+        return dict(scope=_scope(candidate, release, ext), number=number, season=verdict.season,
+                    offset=number - verdict.episodes[0], ids=dict(candidate["seasons"][str(verdict.season)]),
+                    title=candidate["title"], label=verdict.label)
     except (_Hold, KeyError, IndexError, ValueError, TypeError, AttributeError):
         return None
+
+
+def memory_preview(rule: dict) -> dict:
+    """Describe the checked range without filling gaps or predicting an unverified landing."""
+    offset, season, number = rule["offset"], rule["season"], rule["number"]
+    intervals = []
+    for n in sorted(int(k) for k in rule["ids"]):
+        if n <= 0 or n + offset <= 0:
+            continue
+        if intervals and n == intervals[-1][1] + 1:
+            intervals[-1][1] = n
+        else:
+            intervals.append([n, n])
+    ranges = []
+    for start, end in intervals:
+        source, target = f"原号 {start + offset}", f"S{season:02d}E{start:02d}"
+        if start != end:
+            source += f" 至 {end + offset}"
+            target += f" 至 E{end:02d}"
+        ranges.append(f"{source} → {target}")
+    head = f'{rule["label"]}《{rule["title"]}》'
+    following = number + 1 - offset
+    target = f"原号 {number+1} → S{season:02d}E{following:02d}"
+    if str(following) not in rule["ids"]:
+        target += "，尚未列入本季，届时再核"
+    return {"scope": head + "，" + "，".join(ranges), "next": target}

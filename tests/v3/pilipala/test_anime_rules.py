@@ -154,44 +154,33 @@ def confirmed(path, entry):
     item, = entry["candidates"]
     if item["kind"] != "episode":
         return entry
-    schedule = release_group(item, path)
+    # A verified non-integer or zero source position is never extrapolated as a season rule.
+    if "12.5" in path and ("总集篇" in path or "Recap" in path):
+        schedule = [item["seasons"]["0"]["1"]]
+        position = dict(position=1, number="12.5")
+    elif "第0集 序章" in path:
+        schedule = [item["seasons"]["0"]["3"]]
+        position = dict(position=1, number="0")
+    else:
+        schedule = release_group(item, path)
+        position = {}
     if not schedule:
         return entry
     table = {str(i): [n] for i, n in enumerate(schedule, 1)}
-    group = dict(id="release", season=1)
+    group = dict(id="release", season=1, **position)
     if "完结篇" in path:
         group["position"] = 1 if "前篇" in path else 2
     return dict(entry, group=group, candidates=[dict(item, groups={"release": {"1": table}})])
 
 
-def prior_rules(catalog):
-    previous = [
-        ("云灯环线 第12.5话 总集篇.mkv", 1),
-        ("云灯环线 - 12.5 [Recap][1080P].mkv", 1),
-        ("潮砂录 第0集 序章.mkv", 3),
-    ]
-    result = []
-    for path, episode in previous:
-        entry = lookup(path, "-", "-", catalog)
-        item, = entry["candidates"]
-        entry["correction"] = dict(kind="episode", media_id=item["media_id"], season=0, episodes=[episode])
-        facts = {path: entry}
-        verdict, = judge([file(path)], facts, [])
-        rule = memory_for(file(path), facts, verdict)
-        assert rule, verdict
-        result.append(rule)
-    return json.loads(json.dumps(result))
-
-
 def replay(rows, verified, catalog=CATALOG):
-    memory = prior_rules(catalog) if verified else []
     outputs = {}
     for row in rows:
         path = row["path"]
         entry = lookup(path, row["raw_season"], row["raw_episode"], catalog)
         if verified:
             entry = confirmed(path, entry)
-        verdict, = judge([file(path)], {path: entry}, memory)
+        verdict, = judge([file(path)], {path: entry}, [])
         outputs[row["id"]] = verdict
     return outputs
 
@@ -253,33 +242,107 @@ def test_anime_late_version():
 
 
 def test_anime_memory():
-    path = "发行/星组/[星组] 云灯环线 S2 - 26 [WEB].mkv"
-    third = path.replace("26", "28")
-    choice = dict(kind="episode", media_id=A["media_id"], season=2, episodes=[1])
-    entry = dict(candidates=[A], correction=choice)
-    facts = {path: entry}
+    today = "2026-12-29"
+    path = "发行/星组/[星组] 云灯环线 S2 - 29 [WEB].mkv"
+    incoming = path.replace("29", "30")
+    choice = dict(kind="episode", media_id=A["media_id"], season=2, episodes=[5])
+    item = deepcopy(A)
+    item["episode_details"] = {"2": {str(n): {"date": today} for n in range(1, 13)}}
+    origin = dict(candidates=[item], correction=choice, today=today)
+    facts = {path: origin}
     start, = judge([file(path)], facts, [])
-    ids = A["seasons"]["2"]
-    mapping = {str(25 + int(n)): [value] for n, value in ids.items()}
-    rule = json.loads(json.dumps(memory_for(file(path), facts, start, mapping)))
-    assert run(path, memory=[rule]) == start
-    assert run(third, memory=[rule]).episodes == (3,)
-    assert run(third, memory=[memory_for(file(path), facts, start)]).action == "hold"
-    for other in (path.replace("26", "38"), third.replace("星组", "雪组"), third.replace("发行/", ""),
-                  third.replace("WEB", "BD"), third.replace("云灯环线", "Cloud Loop"),
-                  third.replace("S2", "S3"), third.replace(".mkv", ".mp4")):
-        assert run(other, memory=[rule]).action == "hold", other
+    assert start.action == "episode"
+    rule = json.loads(json.dumps(memory_for(file(path), facts, start)))
+    assert rule["season"] == 2 and rule["offset"] == 24 and rule["number"] == 29
+    assert rule["ids"] == item["seasons"]["2"]
+    preview = rules["memory_preview"](rule)
+    assert "原号 25 至 36" in preview["scope"] and "S02E01 至 E12" in preview["scope"]
+    assert "星组" in preview["scope"] and "云灯环线" in preview["scope"]
+    assert "S02E06" in preview["next"] and "30" in preview["next"]
+    assert rules["source_number"](file(path), facts) == "29"
+    assert run(incoming, [item]).action == "hold"
+    assert run(incoming, [item], memory=[rule]).action == "hold"  # No reference date.
+    for number in range(25, 37):
+        name = path.replace("29", str(number))
+        entry = {name: dict(candidates=[item], today=today)}
+        assert rules["matches"](file(name), entry, rule)
+        v, = judge([file(name)], entry, [rule])
+        assert (v.season, v.episodes) == (2, (number - 24,)), v
+    for number in (1, 24, 37, 38):
+        assert run(path.replace("29", str(number)), [item], [rule], today=today).action == "hold"
+    for other in (incoming.replace("星组", "雪组"), incoming.replace("发行/", ""),
+                  incoming.replace("WEB", "BD"), incoming.replace("云灯环线", "Cloud Loop"),
+                  incoming.replace("S2", "S3"), incoming.replace(".mkv", ".mp4")):
+        evidence = {other: dict(candidates=[item], today=today)}
+        assert not rules["matches"](file(other), evidence, rule)
+        assert run(other, [item], [rule], today=today).action == "hold"
     for change in (dict(year=2021), dict(media_id=88888)):
-        assert run(path, [dict(A, **change)], memory=[rule]).action == "hold"
-    assert run(third.replace("28", "03"), memory=[rule]).episodes == (3,)
-    changed = deepcopy(A)
-    changed["seasons"]["2"]["3"] = 123
-    assert run(third, [changed], memory=[rule]).action == "hold"
-    different = deepcopy(rule)
-    different["mapping"]["28"] = rule["mapping"]["29"]
-    assert run(third, memory=[different, rule]).action == "hold"
-    assert run(third, memory=[different, rule], correction=choice).episodes == (1,)
-    assert memory_for(file(path), facts, start, {"26": [ids["3"]]}) is None
+        assert run(incoming, [dict(item, **change)], [rule], today=today).action == "hold"
+    assert run("云灯环线 S02E03.mkv", [item], [rule], today=today).episodes == (3,)
+    for date, allowed in ((None, False), ("", False), ("2026-02-29", False), ("2026-12-31", False),
+                          ("2026-12-30", True), (today, True), ("2025-12-01", True)):
+        changed = deepcopy(item)
+        changed["episode_details"]["2"]["6"]["date"] = date
+        result = run(incoming, [changed], [rule], today=today)
+        assert result.action == ("episode" if allowed else "hold"), (date, result)
+    for missing in (False, True):
+        changed = deepcopy(item)
+        if missing:
+            del changed["seasons"]["2"]["1"]
+        else:
+            changed["seasons"]["2"]["1"] = 123
+        assert run(incoming, [changed], [rule], today=today).action == "hold"
+    longer = deepcopy(item)
+    longer["seasons"]["2"]["13"] = 333
+    longer["episode_details"]["2"]["13"] = {"date": "2026-12-30"}
+    following = path.replace("29", "37")
+    assert run(following, [longer], [rule], today=today).episodes == (13,)
+    assert "13" not in rule["ids"]
+    different = dict(rule, offset=23)
+    assert run(incoming, [item], [different, rule], today=today).action == "hold"
+    assert run(incoming, [item], [rule, different], today=today, correction=choice).episodes == (5,)
+    assert run(incoming, [item], [rule, rule], today=today).episodes == (6,)
+    assert run(incoming, [item], [], today=today).action == "hold"
+
+
+def test_non_linear_memory():
+    for suffix, season, episodes in (("OVA 01", 0, [7]), ("SP01", 1, [1]), ("第0集", 1, [1]),
+                                     ("12.5", 1, [12]), ("S01E01-E02", 1, [1, 2]),
+                                     ("S01E01-E02", 1, [1]), ("- 01", 0, [1]), ("S02E02 [27]", 2, [2])):
+        path = "云灯环线 " + suffix + ".mkv"
+        choice = dict(kind="episode", media_id=A["media_id"], season=season, episodes=episodes)
+        facts = {path: dict(candidates=[A], correction=choice)}
+        row, = judge([file(path)], facts, [])
+        assert row.action == "episode", row
+        assert memory_for(file(path), facts, row) is None, suffix
+    for suffix, expected in (("S02E03v2", "3"), ("OVA 01", "1"), ("第0集", "0"),
+                             ("- 12.5", "12.5"), ("S01E03-E04", "3-4"), ("1920x1080", "")):
+        path = "云灯环线 " + suffix + ".mkv"
+        assert rules["source_number"](file(path), {path: dict(candidates=[A])}) == expected
+
+
+def test_continuous_seasons():
+    item = tv(99, "候鸟之歌", 2002, [2, 2])
+    item["seasons"].update({"2": {"3": 301, "4": 302}, "3": {"5": 401, "6": 402}})
+    for n in range(1, 7):
+        v = run(f"候鸟之歌 - {n:02d}.mkv", [item])
+        assert (v.season, v.episodes) == ((n+1)//2, (n,)), v
+    assert run("候鸟之歌 S02E03.mkv", [item]).episodes == (3,)
+    for suffix in ("S01E03", "S02E01", "S03E04", "03-04", "02-03", "OVA03", "Part 2 - 03", "07"):
+        assert run(f"候鸟之歌 {suffix}.mkv", [item]).action == "hold"
+    for bad in ({"1": 301, "2": 302}, {"2": 301, "3": 302}, {"3": 301, "5": 302}, {}, None):
+        variant = deepcopy(item)
+        if bad is None:
+            del variant["seasons"]["2"]
+        else:
+            variant["seasons"]["2"] = bad
+        assert run("候鸟之歌 05.mkv", [variant]).action == "hold"
+    long = tv(102, "远航年鉴", 1999, [0, 891])
+    long["seasons"].update({"2": {str(i): 5000+i for i in range(892, 1089)},
+                            "3": {str(i): 5000+i for i in range(1089, 1156)}})
+    v = run("远航年鉴 - 1100 [1080p].mkv", [long])
+    assert (v.season, v.episodes) == (3, (1100,)), v
+    assert run("远航年鉴 S02E1100.mkv", [long]).action == "hold"
 
 
 def test_anime_original_episode_ids():
