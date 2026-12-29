@@ -34,7 +34,8 @@ media_compose config --images
 仅用于隔离的空 MoviePilot 和 Jellyfin。OpenList 的存储已经连好，先在同一盘准备专用根目录、来件、电影、剧集和番剧子目录。关闭匿名写入和旧整理器，两条目录规则都关监控。备份配置。在受信主机上准备以下两份文件，勿加到 Git，勿把值写进命令、日志或终端历史。
 
 - 将 [setup.json.example](setup.json.example) 复制到 `$PILIPALA_DIR/setup.json`，root 持有，0600。分别填管理员、独立口令、MoviePilot 固定 API 密钥、OpenList 管理令牌及受限账号。`base_path` 不能是根 `/`。另填 LDAP 绑定信息及只匹配获准观看者的过滤条件。明文只用于本机回环。探测账号未创建时留空 `probe_id`，日后填专用普通账号的 32 位 ID 再跑一次，别把此账号交给权限同步。
-- 上文的 `pilipala.json` 由 MoviePilot 的 UID 持有。`storage` 选一个固定且未用的 ID，例如 `storage-intake`。路径相对于受限账号的根。新增的 `anime` 和 `movies`、`series` 必须是三个独立的同级目录。示例的 `/library` 和 `/media` 对应下载前缀末尾的 `/library/media/`。先保留 `jellyfin_key` 的示例占位符，验收样本字段稍后填。脚本只回填独立的入库密钥，持独占锁写入原文件并同步，以便已挂载这个文件的容器读到新值。不要换成账号同步或播放凭据。
+- 上文的 `pilipala.json` 由 MoviePilot 的 UID 持有。`storage` 选一个固定且未用的 ID，例如 `storage-intake`。路径相对于受限账号的根。新增的 `anime` 和 `movies`、`series` 必须是三个独立的同级目录。示例的 `/library` 和 `/media` 对应下载前缀末尾的 `/library/media/`。先保留 `jellyfin_key` 的示例占位符，验收样本字段稍后填。脚本回填独立的入库密钥，持独占锁对原文件一次写入，内容较短时补空格，同步后回读核对。不要换成账号同步或播放凭据。
+- 整理失败和新增待核共用播放告警地址。宿主从 `media-alert.url` 读首行，从 `media.env` 读 `ALERT_FORMAT`，把这两项传入一次性初始化容器。脚本将它们写为 `alert_url` 和 `alert_format`。缺少 HTTPS 地址或格式不在 `text`、`json` 范围内时，复跑会移除这两个键。此时插件只记日志，入库照常。插件启用时读取配置，轮换后请重新加载插件。
 
 从仓库根目录执行。使用 Linux 宿主网络，本地库与私有配置分别单独挂载。标准输入只给初始化进程，标准输出只含电影、剧集、番剧三项观影库 ID。成功后再将这份 `enabled_folders` 列表交给账号同步端，缺少列表时先不要启动同步。
 
@@ -42,8 +43,18 @@ media_compose config --images
 (
     set -eu
     umask 077
+    set +x
+    unset ALERT_FORMAT
     . "$PILIPALA_DIR/media.env"
+    MEDIA_ALERT_URL=
+    file=$PILIPALA_DIR/media-alert.url
+    if [ -f "$file" ] && [ ! -L "$file" ] &&
+        LC_ALL=C ls -nd "$file" | awk '$1=="-rw-------" && $3=="0" {ok=1} END {exit !(ok && NR==1)}'; then
+        IFS= read -r MEDIA_ALERT_URL <"$file" || :
+    fi
+    export MEDIA_ALERT_URL ALERT_FORMAT
     docker run --rm -i --network host --read-only --user "$MEDIA_UID:$MEDIA_GID" \
+      -e MEDIA_ALERT_URL -e ALERT_FORMAT \
       --mount "type=bind,src=$PWD/deploy/setup.py,dst=/setup.py,readonly" \
       --mount "type=bind,src=$PILIPALA_DIR/pilipala.json,dst=/run/secrets/pilipala.json" \
       --mount "type=bind,src=$MEDIA_ROOT/library,dst=/library" \
