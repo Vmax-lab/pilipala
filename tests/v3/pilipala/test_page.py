@@ -100,11 +100,12 @@ def test_review_special_preview_confirmation_and_revoke():
 
 
 def test_review_read_only_or_changed():
-    with review(status='uncertain') as (client, _, intake):
-        assert client.get('/held').json()['items'][0]['status'] == 'uncertain'
-        for choice in (PICK, IGNORE, dict(PICK, confirm='old')):
-            assert client.post('/correct', json=choice).status_code == 409
-        assert not intake.correct.called
+    for status in ('retry', 'uncertain'):
+        with review(status=status) as (client, _, intake):
+            assert client.get('/held').json()['items'][0]['status'] == status
+            for choice in (PICK, IGNORE, dict(PICK, confirm='old')):
+                assert client.post('/correct', json=choice).status_code == 409
+            assert not intake.correct.called
     with review() as (client, _, intake):
         for change in (dict(dest='any'), dict(path='any'), dict(storage='any'), dict(actor='1'),
                        dict(item_id='rev|b'), dict(confirm=''), dict(episodes=[1]), dict(season=False),

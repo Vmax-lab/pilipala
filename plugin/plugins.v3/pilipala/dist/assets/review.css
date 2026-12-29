@@ -56,7 +56,7 @@
   border-block-start: 1px solid var(--pp-line);
   padding-block: 5px;
 }
-.pp-review button.pp-row { width: 100%; text-align: start; border: 0; padding: 12px; }
+.pp-review article .pp-row { width: 100%; text-align: start; border: 0; padding: 12px; }
 .pp-review .pp-row[aria-expanded=true] { background: var(--pp-tint); }
 .pp-review small { display: block; margin-block-start: 4px; }
 .pp-review :is(.pp-note, small, dt) { opacity: .82; font-size: .875rem; }
@@ -86,7 +86,7 @@
 .pp-review .pp-record { padding-block: 12px; }
 .pp-review .pp-record button { justify-self: start; }
 @media (max-width: 500px) {
-  .pp-review :is(button.pp-row, .pp-detail) { padding-inline: 5px; }
+  .pp-review :is(article .pp-row, .pp-detail) { padding-inline: 5px; }
   .pp-review :is(select, input[type=search]) { font-size: 16px; }
   .pp-review .pp-row { align-items: start; }
   .pp-review header .pp-actions button { padding-inline: 8px; }

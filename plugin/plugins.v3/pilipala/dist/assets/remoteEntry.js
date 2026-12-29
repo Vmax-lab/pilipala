@@ -279,6 +279,14 @@ const Page = {
       ])
     }
     function item(row) {
+      if (row.status === 'retry') {
+        return h('article', { key: row.item_id }, [
+          box('pp-row', [
+            box('pp-name', [h('strong', row.path), h('small', '片名资料暂时没取到，会自动再试，不用处理')]),
+            h('span', { class: 'pp-tag' }, '等待资料'),
+          ]),
+        ])
+      }
       const active = state.current === row.item_id
       const readonly = row.status !== 'hold'
       const name = row.path.split('/').pop()
