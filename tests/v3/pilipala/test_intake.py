@@ -113,7 +113,8 @@ def fixture():
         config = root/'settings.json'
         config.write_text(json.dumps(dict(storage='remote', incoming='/in', movies='/lib/Movies',
                                           series='/lib/Series', anime='/lib/Anime', jellyfin_key='fake')))
-        rules = SimpleNamespace(File=File, judge=cloud.judge, memory_for=lambda *a: {'test': True})
+        rules = SimpleNamespace(File=File, judge=cloud.judge, memory_for=lambda *a: None,
+                                source_number=lambda *a: '')
         def gather(files):
             return {f.path: {'candidates': [dict(SHOW)]} for f in files}
         with patch.dict(os.environ, STRM_PREFIX='http://127.0.0.1:9003/d/lab/'), \
@@ -206,7 +207,8 @@ def test_intake_correction_single_use_and_disabled():
         app.enabled = False
         assert not intake.correct(app, key, 91, 'episode', 0, [7], False)['ok']
         app.enabled = True
-        args = (app, key, 91, 'episode', 0, [7], True)
+        assert not intake.correct(app, key, 91, 'episode', 0, [7], True, actor='one')['ok']
+        args = (app, key, 91, 'episode', 0, [7], False)
         preview = intake.correct(*args, actor='one')
         assert preview['status'] == 'preview' and not cloud.moves and not intake.memories(app)
         assert not intake.correct(*args, confirm=preview['preview_id'], actor='two')['ok']
@@ -214,9 +216,7 @@ def test_intake_correction_single_use_and_disabled():
         assert intake.correct(*args, confirm=preview['preview_id'], actor='one')['ok']
         assert not intake.correct(*args, confirm=preview['preview_id'], actor='one')['ok']
         assert cloud.moves == 1 and not intake.held(app)
-        rule, = intake.memories(app)
-        assert rule['scope'] == preview['memory']['scope'] == 'pack/Demo.S00E07.mkv → TMDB 91 S00E07'
-        assert intake.revoke(app, rule['id'], 'one')['ok'] and not intake.memories(app)
+        assert not intake.memories(app)
 
 
 def test_facts_preserve_original_ids_and_page_failure():
@@ -259,7 +259,7 @@ def test_intake_late_version_needs_separate_confirmation():
             intake.round(app)
             held, = intake.held(app)
             assert held['late_version'] and held['reason'] == '这一集已经有了，另一个版本等你决定'
-            assert held['number'] == 'S00E07' and 'S00E07' in held['evidence'] and '701' in held['evidence']
+            assert 'S00E07' in held['evidence'] and '701' in held['evidence']
             assert 'step_id' not in held
             assert not cloud.moves and not app.jelly.called
             args = (app, held['item_id'], 91, 'episode', 0, [7], False)
@@ -615,9 +615,9 @@ def test_intake_review_quotes_release_marks_without_selecting_a_group():
             intake.round(app)
             intake.round(app)
         held, = intake.held(app)
-        assert 'Example' in held['group'] and held['number'] == 'OVA 01、#15'
+        assert 'Example' in held['group'] and not held.get('number')
         assert not held.get('evidence') and 'step_id' not in held
-        assert page._item(app, held)['number'] == held['number']
+        assert 'Example' in page._item(app, held)['group']
         with closing(app.database()) as db:
             evidence = json.loads(db.execute('SELECT evidence FROM intake').fetchone()[0])
             assert 'group' not in evidence  # A release team is not a TMDB episode group.
@@ -825,3 +825,107 @@ def test_intake_same_destination_explains_which_copy_stays():
         intake.round(app)
         held, = intake.held(app)
         assert held['reason'] == '同名的一份已经收下，这一份等你决定' and not cloud.moves
+
+
+@contextmanager
+def season_batch(count=12, loose=False):
+    from app.plugins.pilipala import rules
+
+    with fixture() as (app, cloud), patch.object(intake, '_rules', return_value=rules):
+        base = '/in/' if loose else '/in/Pack/'
+        cloud.name = lambda n: base+'[Example] Demo S2 - '+str(n)+' [WEB].mkv'
+        cloud.files = {cloud.name(n): item(cloud.name(n)) for n in range(25, 25+count)}
+        ids = {str(n): 200+n for n in range(1, 13)}
+        dates = {str(n): {'date': '2026-09-01'} for n in range(1, 13)}
+        cloud.series = dict(SHOW, seasons={'1': {'1': 101}, '2': ids}, episode_details={'2': dates})
+        cloud.commits = []
+
+        def gather(files):
+            return {f.path: {'candidates': [dict(cloud.series)], 'today': '2026-12-29'} for f in files}
+
+        def manual(body):
+            src = body['fileitem']['path']
+            with closing(app.database()) as reader:
+                target = reader.execute('SELECT dest FROM intake WHERE src=? AND slot IS NOT NULL', (src,)).fetchone()[0]
+            episode = int(body['episode_detail'])
+            assert body['season'] == 2 and f'S02E{episode:02d}' in target
+            reply = dict(source=src, source_storage='remote', target=target, type='电视剧', success=True,
+                         season=2, episode=episode)
+            cloud.requests.append((src, body['preview']))
+            if not body['preview']:
+                cloud.commits.append(episode)
+                if cloud.fail == 'accepted' and episode == 5:
+                    reply['state'] = 'accepted'
+                else:
+                    assert target not in cloud.files
+                    cloud.files.pop(src)
+                    cloud.files[target] = item(target)
+                    reply['state'] = 'completed'
+            return dict(success=True, data=dict(items=[reply]))
+
+        with patch.object(facts, 'gather', gather), patch.object(intake, '_manual', manual):
+            intake.round(app)
+            intake.round(app)
+            held = intake.held(app)
+            assert len(held) == count and not cloud.requests, held[:1]
+            anchor = next(r for r in held if r['path'] == cloud.name(29)[4:])
+            assert anchor['number'] == '29'
+            args = (app, anchor['item_id'], 91, 'episode', 2, [5], True)
+            yield app, cloud, args
+
+
+def test_intake_remember_season_rechecks_each_listed_sibling_only_after_first_landing():
+    for loose in (False, True):
+        with season_batch(loose=loose) as (app, cloud, args):
+            preview = intake.correct(*args, actor='admin')
+            assert preview['ok'] and not cloud.commits, preview
+            rule = preview['memory']
+            assert '原号 25 至 36' in rule['scope'] and 'S02E06' in rule['next']
+            assert len(rule['affected']) == 11 and all('→' in p and ' - 29 ' not in p for p in rule['affected'])
+            assert not intake.memories(app)
+            result = intake.correct(*args, actor='admin', confirm=preview['preview_id'])
+            assert result['ok'] and cloud.commits[0] == 5 and sorted(cloud.commits) == list(range(1, 13)), result
+            assert not intake.held(app)
+            memory, = intake.memories(app)
+            assert memory['scope'] == rule['scope']
+            assert all((cloud.name(n), True) in cloud.requests for n in range(25, 37))
+            assert not intake.correct(*args, actor='admin', confirm=preview['preview_id'])['ok']
+            assert intake.revoke(app, memory['id'], 'admin')['ok'] and not intake.memories(app)
+            intake.round(app)
+            assert len(cloud.commits) == 12
+
+
+def test_intake_season_confirmation_rejects_changed_fingerprint_and_unlisted_future_airdate():
+    with season_batch() as (app, cloud, args):
+        cloud.series['episode_details']['2']['7']['date'] = '2027-06-10'
+        preview = intake.correct(*args, actor='admin')
+        assert preview['ok'] and len(preview['memory']['affected']) == 10
+        cloud.files[cloud.name(30)].modify_time += 1
+        assert not intake.correct(*args, actor='admin', confirm=preview['preview_id'])['ok']
+        assert not cloud.commits and not intake.memories(app)
+
+
+def test_intake_remember_season_resumes_after_confirmed_event_not_while_accepted():
+    with season_batch(count=7) as (app, cloud, args), closing(app.database()) as db:
+        cloud.series['episode_details']['2']['7']['date'] = '2027-06-10'
+        preview = intake.correct(*args, actor='admin')
+        cloud.fail = 'accepted'
+        result = intake.correct(*args, actor='admin', confirm=preview['preview_id'])
+        assert result['status'] == 'uncertain' and cloud.commits == [5] and not intake.memories(app)
+        cloud.series['episode_details']['2']['7']['date'] = '2026-12-01'
+        app.init_plugin({'enabled': True})
+        intake.round(app)
+        assert cloud.commits == [5]
+        dst, = db.execute("SELECT dest FROM intake WHERE status='uncertain'").fetchone()
+        src = cloud.files.pop(cloud.name(29))
+        cloud.files[dst] = item(dst)
+        intake.receipt(db, src, cloud.files[dst])
+        intake.round(app)
+        assert sorted(cloud.commits) == [1, 2, 3, 4, 5, 6]
+        assert cloud.name(31) in cloud.files and len(intake.held(app)) == 1
+        intake.round(app)
+        assert len(cloud.commits) == 6 and len(intake.memories(app)) == 1
+        cloud.files[cloud.name(32)] = item(cloud.name(32))
+        intake.round(app)
+        intake.round(app)
+        assert cloud.commits[-1] == 8 and cloud.name(31) in cloud.files

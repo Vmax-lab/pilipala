@@ -39,8 +39,11 @@ def install(db):
             UNIQUE(storage, src, stamp), UNIQUE(storage, slot));
         CREATE INDEX IF NOT EXISTS intake_dest ON intake(dest);
     """)
-    if 'retry_since' not in {row[1] for row in db.execute('PRAGMA table_info(intake)')}:
+    columns = {row[1] for row in db.execute('PRAGMA table_info(intake)')}
+    if 'retry_since' not in columns:
         db.execute('ALTER TABLE intake ADD COLUMN retry_since REAL')
+    if 'followups' not in columns:
+        db.execute('ALTER TABLE intake ADD COLUMN followups TEXT')
 
 
 def _json(value):
@@ -357,7 +360,8 @@ def _hold(db, key, reason, *, retry=False):
             alert.hold(db, key)
 
 
-def _submit(app, db, cloud, row, plan, package, *, preview=False, memory=None, actor=None, current=()):
+def _submit(app, db, cloud, row, plan, package, *, preview=False, memory=None, actor=None, current=(),
+            followups=None):
     """Reserve both names before preview. Only the moving state can perform a write."""
     key, src = row['id'], Path(row['src'])
     root = _roots(app)[plan['root']]
@@ -366,8 +370,9 @@ def _submit(app, db, cloud, row, plan, package, *, preview=False, memory=None, a
     _require(not db.execute('SELECT 1 FROM work WHERE path=?', (str(dst),)).fetchone(), '同名的一份已经收下，这一份等你决定')
     try:
         db.execute("""UPDATE intake SET plan=?,dest=?,slot=?,status='preview',actual=NULL,
-                      memory=?,actor=?,version=? WHERE id=?""",
-                   (_json(plan), str(dst), slot, _json(memory) if memory else None, actor, VERSION, key))
+                      memory=?,actor=?,version=?,followups=? WHERE id=?""",
+                   (_json(plan), str(dst), slot, _json(memory) if memory else None, actor, VERSION,
+                    _json(followups) if followups and not preview else None, key))
     except sqlite3.IntegrityError:
         raise Hold('另一来源已占用目标名。') from None
     source = _validate(app, cloud, src, row['stamp'], root, dst)
@@ -474,7 +479,7 @@ def _existing(app, db, cloud, evidence):
                     m['existing_dir'] = folder
 
 
-def _batch(app, db, cloud, package, first_seen, correction=None):
+def _batch(app, db, cloud, package, first_seen, correction=None, proposed=None):
     rules = _rules()
     # Ignore only the exact revision in logical collisions. Keep every physical file in package.
     ignored = {tuple(row) for row in db.execute("SELECT src,stamp FROM intake WHERE storage=? AND status='ignored'",
@@ -493,6 +498,10 @@ def _batch(app, db, cloud, package, first_seen, correction=None):
     memories = [json.loads(r[0]) for r in db.execute("""SELECT memory FROM intake WHERE storage=?
                 AND status='done' AND memory IS NOT NULL AND revoked IS NULL AND version=? AND activated<?""",
                 (app.storage, VERSION, first_seen))]
+    # Single-number mappings from earlier previews are not seasonal authorizations.
+    memories = [m for m in memories if 'offset' in m and 'ids' in m]
+    if proposed:
+        memories.append(proposed)
     verdicts = rules.judge(files, evidence, memories)
     _require([v.path for v in verdicts] == [f.path for f in files], '来件清单与裁决不一致。')
     slots = defaultdict(list)
@@ -545,6 +554,78 @@ def _pending(db, store):
                       (store,)).fetchall()
 
 
+def _related(app, db, cloud, packages, anchor, memory, *, approved=None):
+    """Calculate the other eligible holds in this release. Never authorize a whole folder."""
+    rules = _rules()
+    groups = defaultdict(dict)
+    for row in db.execute("SELECT * FROM intake WHERE storage=? AND status='hold' AND id<>? ORDER BY src",
+                          (app.storage, anchor['id'])):
+        if approved is not None and row['id'] not in approved:
+            continue
+        src = Path(row['src'])
+        if src.parent != Path(anchor['src']).parent or json.loads(row['plan'] or '{}').get('late_version'):
+            continue
+        relative = src.relative_to(app.inbox)
+        key = relative.parts[0]
+        item = packages.get(key, {}).get(src)
+        if item and _stamp(item) == row['stamp']:
+            groups[key][str(relative)] = row
+
+    current = set()
+    for key, rows in groups.items():
+        package = packages[key]
+        files, evidence, verdicts = _batch(app, db, cloud, package, float('inf'), proposed=memory)
+        for file, verdict in zip(files, verdicts):
+            row = rows.get(file.path)
+            if not row:
+                continue
+            entry = evidence[file.path]
+            if entry.get('retry'):
+                db.execute('UPDATE control SET retry=?', (time()+entry['retry'],))
+                raise Hold('资料未取全，稍后再核对同季来件。')
+            if (entry.get('error') or verdict.action != 'episode' or not rules.matches(file, evidence, memory)
+                    or verdict.season != memory['season'] or len(verdict.episodes) != 1):
+                continue
+            try:
+                plan = _plan(app, db, row, package, verdict, entry)
+                dst = _roots(app)[plan['root']] / plan['dest']
+                if _versions(app, db, cloud, plan, current):
+                    continue
+                _validate(app, cloud, Path(row['src']), row['stamp'], _roots(app)[plan['root']], dst)
+            except Hold:
+                continue
+            spec = dict(id=row['id'], path=file.path, stamp=row['stamp'], target=str(dst),
+                        media=plan['media_id'], season=plan['season'], episodes=list(plan['episodes']),
+                        ids=plan['episode_ids'])
+            if approved is None or approved[row['id']] == spec:
+                yield spec, row, plan, package, current
+
+
+def _resume(app, db, cloud, packages, anchor_id=None):
+    """Re-judge after the anchor is done, including a late completion after restart."""
+    ready = db.execute("""SELECT * FROM intake WHERE storage=? AND status='done' AND version=?
+                         AND memory IS NOT NULL AND revoked IS NULL AND followups IS NOT NULL
+                         AND (? IS NULL OR id=?)""", (app.storage, VERSION, anchor_id, anchor_id)).fetchall()
+    for anchor in ready:
+        approved = {p['id']: p for p in json.loads(anchor['followups'])}
+        try:
+            for spec, row, plan, package, current in _related(
+                    app, db, cloud, packages, anchor, json.loads(anchor['memory']), approved=approved):
+                try:
+                    if _submit(app, db, cloud, row, plan, package, current=current, actor=anchor['actor']):
+                        package.pop(Path(row['src']))
+                        current.add(spec['target'])
+                except Hold as error:
+                    _hold(db, row['id'], str(error))
+                except Exception:
+                    _hold(db, row['id'], '整理接口中断，请核对原任务。')
+                    raise
+        except Hold:
+            # Incomplete upstream evidence. Keep the exact approved list for the next round.
+            return
+        db.execute('UPDATE intake SET followups=NULL WHERE id=?', (anchor['id'],))
+
+
 def _run(app, db, cloud):
     # Only a durable moving intention can have caused a write. Recheck interrupted automatic previews.
     db.execute("""UPDATE intake SET status='waiting',slot=NULL,actual=NULL,preview_id=NULL
@@ -559,6 +640,7 @@ def _run(app, db, cloud):
         blocked.update((_key(src), _key(src.with_name(Path(row['dest']).name))))
     current = set()
     packages = _snapshot(app, cloud)
+    _resume(app, db, cloud, packages)
     seen = {(str(p), _stamp(x)) for package in packages.values() for p, x in package.items()}
     for row in db.execute("SELECT * FROM intake WHERE storage=? AND status IN ('waiting','hold','retry')", (app.storage,)):
         if (row['src'], row['stamp']) not in seen:
@@ -634,15 +716,15 @@ def round(app):
         return
 
 
-def _review_marks(path, entry, plan):
+def _review_marks(path, stamp, entry, plan):
     """Display literal release marks and verified IDs. These fields never drive a decision."""
     fields = {}
     if entry.get('release_team'):
         fields['group'] = entry['release_team'] + '（MP 识别，待核）'
-    marks = re.findall(r'(?i)(?:S\d+E|OVA[ ._-]*|OAD[ ._-]*|SP[ ._-]*|(?<!\S)#)\d+(?:\.\d+)?(?:-E?\d+)?'
-                       r'|第\d+(?:\.\d+)?[集话話]', path.stem)
-    if marks:
-        fields['number'] = '、'.join(marks)
+    size, mtime, _ = json.loads(stamp)
+    rules = _rules()
+    file = rules.File(str(path), size, str(mtime))
+    fields['number'] = rules.source_number(file, {str(path): entry})
     if plan.get('episode_ids'):
         numbers = '、'.join(f"S{plan['season']:02d}E{n:02d} 对应单集 {eid}"
                            for n, eid in zip(plan['episodes'], plan['episode_ids']))
@@ -662,7 +744,7 @@ def held(app):
             entry = json.loads(row['evidence'] or '{}')
             plan = json.loads(row['plan'] or '{}')
             path = Path(row['src']).relative_to(app.inbox)
-            items.append(dict(plan, **_review_marks(path, entry, plan), id=row['id'], item_id=row['id'],
+            items.append(dict(plan, **_review_marks(path, row['stamp'], entry, plan), id=row['id'], item_id=row['id'],
                               path=str(path), actual=row['actual'],
                               status=row['status'] if row['status'] in ('hold', 'retry') else 'uncertain',
                               reason=row['reason'] or '等待核实移动结果。', mp=entry.get('mp'),
@@ -670,10 +752,11 @@ def held(app):
     return items
 
 
-def _scope(app, row, plan=None):
-    plan = plan or json.loads(row['plan'])
-    serial = f"S{plan['season']:02d}" + '-'.join(f'E{n:02d}' for n in plan['episodes'])
-    return f"{Path(row['src']).relative_to(app.inbox)} → TMDB {plan['media_id']} {serial}"
+def _scope(app, row):
+    memory = json.loads(row['memory'])
+    if 'offset' in memory and 'ids' in memory:
+        return _rules().memory_preview(memory)['scope']
+    return f"{Path(row['src']).relative_to(app.inbox)}（旧版单号，已停用）"
 
 
 def memories(app):
@@ -719,7 +802,8 @@ def correct(app, item_id, media_id, kind, season, episodes, remember, *, confirm
             cloud = Alist(app.storage)
             src = Path(row['src'])
             relative = src.relative_to(app.inbox)
-            package = _snapshot(app, cloud).get(relative.parts[0], {})
+            packages = _snapshot(app, cloud)
+            package = packages.get(relative.parts[0], {})
             _require(src in package and _stamp(package[src]) == row['stamp'], '来件变化，请重新核对。')
             choice = dict(media_id=media_id, kind=kind, season=season, episodes=episodes)
             files, evidence, verdicts = _batch(app, db, cloud, package, row['seen'], (str(relative), choice))
@@ -739,14 +823,18 @@ def correct(app, item_id, media_id, kind, season, episodes, remember, *, confirm
                 raise Hold('已有版本变化，请重新核对。')
             plan.update(late_version=late, versions=versions)
             memory = _rules().memory_for(file, evidence, v) if remember else None
-            _require(not remember or memory and kind == 'episode', '该发行号缺少可复用的证据。')
-            selection = _json([choice, plan, memory, remember, _bundle(package), VERSION])
+            _require(not remember or memory and kind == 'episode' and season and len(episodes) == 1,
+                     '只可记住普通季的单集整数编法。')
+            followups = []
+            if memory:
+                followups = [spec for spec, *_ in _related(app, db, cloud, packages, row, memory)]
+            selection = _json([choice, plan, memory, followups, _bundle(package), VERSION])
             if confirm is not None:
                 _require(row['selection'] == selection, '本次条件已变化，请重新预览。')
             try:
                 if kind != 'ignore':
                     complete = _submit(app, db, cloud, row, plan, package, preview=confirm is None,
-                                       memory=memory, actor=str(actor))
+                                       memory=memory, actor=str(actor), followups=followups)
                 elif confirm is not None:
                     db.execute("UPDATE intake SET status='ignored' WHERE id=?", (item_id,))
                     return dict(ok=True, status='ignored', message='已忽略，原件未动。')
@@ -757,8 +845,16 @@ def correct(app, item_id, media_id, kind, season, episodes, remember, *, confirm
                     result = dict(ok=True, status='preview', preview_id=token, root=plan['root'], dest=plan['dest'],
                                   message='请核对预览后确认。')
                     if memory:
-                        result['memory'] = dict(scope=_scope(app, row, plan), affected=[v.path], next='仅此发行号，不外推。')
+                        result['memory'] = dict(_rules().memory_preview(memory),
+                                                affected=[f"{r['path']} → {r['target']}" for r in followups])
                     return result
+                if complete and followups:
+                    # A failed sibling must never change the confirmed anchor back to hold.
+                    try:
+                        _resume(app, db, cloud, _snapshot(app, cloud), item_id)
+                    except Exception as error:
+                        db.execute('UPDATE control SET retry=?', (time()+1800,))
+                        logger.warning(f'同季待核清单稍后复查 ({type(error).__name__})')
                 return dict(ok=True, status='done' if complete else 'uncertain',
                             message='已核实落点。' if complete else '等待核实落点，请勿重复提交。')
             except Hold as error:
