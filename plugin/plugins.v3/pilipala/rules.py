@@ -77,7 +77,8 @@ _FIELD_MARKERS = (
     ("unresolved", r"(?:映像)?特典(?:映像|动画|動画)?|pv *[+&] *cm|cm *[+&] *pv"),
 )
 _FRAMES = r"(?<!\d)\d{1,3}(?:\.\d+)?\s*(?:fps|帧|幀)(?![a-z0-9])"
-_TECH = re.compile(_FRAMES + r"|(?<![a-z0-9])(?:\d{3,4}[pi]|\d{3,5}x\d{3,5}|\d+bit|\d+min|4k|hd|"
+_PIXELS = re.compile(r"(?<![a-z0-9])(?:\d{3,4}[pi]|\d{3,5}x\d{3,5})(?![a-z0-9])")
+_TECH = re.compile(_FRAMES + "|" + _PIXELS.pattern + r"|(?<![a-z0-9])(?:\d+bit|\d+min|4k|hd|"
                    r"web(?:[. _-]?dl|rip)?|bd(?:rip)?|blu[. _-]?ray|[hx]\.?26[45]|av1|hevc|avc|jp|"
                    r"(?:aac|flac|dts|ddp?|ac-?3|opus)(?:x\d+|[. _-]?\d\.\d)?)(?![a-z0-9])")
 _MARKED_NUMBER = r"(?: *(?:ep?)? *\d+s?(?: +\d+)?)?(?: *v\d+)?"
@@ -130,24 +131,44 @@ def _purpose(text):
 
 
 def _title_text(stem, candidate):
-    names = [candidate["title"], *candidate.get("aliases", [])]
-    exact = {" ".join(_normal(name).split()) for name in names}
+    def normalized(names):
+        return {" ".join(_normal(name).split()) for name in names if name}
+
+    official = normalized([candidate["title"], *candidate.get("names", [])])
+    exact = official | normalized(candidate.get("aliases", []))
+    # Old recordings stored translated names together with aliases.
+    bases = official if candidate.get("names") else exact
+    tokens = re.compile(r"[a-z0-9]+|[^\W_]")
+    roots = {tuple(tokens.findall(n)) for n in bases}
+    formal = {tuple(tokens.findall(n)) for n in official}
     patterns = []
     for name in sorted(exact, key=lambda n: (-len(n), n)):
-        parts = [re.escape(x) for x in re.findall(r"[a-z0-9]+|[^\W_]", name)]
+        parts = [re.escape(x) for x in tokens.findall(name)]
         if parts:
             patterns.append(r"\s+".join(map(re.escape, name.split())))
             patterns.append(r"(?:[^\w/]|_)*".join(parts))
     spans = {}
+    pending = False
 
     def mark(match):
+        nonlocal pending
         spans[match.span()] = " ".join(match[0].split()) in exact
+        found = list(tokens.finditer(match[0]))
+        words = tuple(part[0] for part in found)
+        if candidate.get("kind") == "episode" and words not in formal:
+            # Keep a season attached to a title alias. An unnumbered arc needs a mapping.
+            for cut in range(len(words) - 1, 0, -1):
+                if words[:cut] in roots:
+                    start = found[cut].start()
+                    if not _SEASON.fullmatch(match[0][start:found[-1].end()]):
+                        pending = True
+                    return " " * start + match[0][start:]
         return _blank(match)
 
     if patterns:
         pattern = r"(?<![^\W_])(?:" + "|".join(patterns) + r")(?=[\W_]|$|第|s\d{1,3}e\d)"
         stem = re.sub(pattern, mark, stem)
-    return stem, spans
+    return stem, spans, pending
 
 
 def _encloses(spans, other):
@@ -163,10 +184,10 @@ def _encloses(spans, other):
 def _titles(stem, candidates, override):
     """A literal enclosing title may disambiguate a suffix. Never fall back after a year conflict."""
     matches = [(c, *_title_text(stem, c)) for c in candidates]
-    ranges = {tuple(spans) for _, _, spans in matches if spans}
-    for candidate, text, spans in matches:
+    ranges = {tuple(spans) for _, _, spans, _ in matches if spans}
+    for candidate, text, spans, pending in matches:
         if override or (spans and all(_encloses(spans, other) for other in ranges)):
-            yield candidate, text
+            yield candidate, text, pending
 
 
 _ID = re.compile(r"(?<![a-z])tmdb(?:id)?[ =_-]+(\d+)\b")
@@ -211,13 +232,12 @@ def _identity(c):
     return c["kind"], c["media_id"]
 
 
-def _choose(stem, entry, override):
-    _require(not entry.get("retry") and (not entry.get("error") or override),
-             "上游资料未取全或同名候选过多，请核对。")
+def _candidates(stem, entry, override):
+    _require(not entry.get("retry"), "上游资料未取全，请稍后重试。")
     tags = set(map(int, _ID.findall(stem)))
     _require(len(tags) <= 1, "作品编号冲突。")
     found = []
-    for candidate, text in _titles(stem, entry["candidates"], override):
+    for candidate, text, pending in _titles(stem, entry["candidates"], override):
         kind, mid = _identity(candidate)
         if (tags and mid not in tags) or (override and mid != override["media_id"]):
             continue
@@ -225,13 +245,23 @@ def _choose(stem, entry, override):
             continue
         text = _ID.sub(_blank, text)
         season = _season(text)
-        years = set(map(int, _YEAR.findall(text)))
+        years = set(map(int, _YEAR.findall(_outside_episodes(text))))
         allowed = {candidate["year"], candidate.get("season_years", {}).get(str(season))}
         if years - allowed:
             continue
-        found.append((candidate, text, season))
+        found.append((candidate, text, season, pending))
+    return found
+
+
+def _choose(stem, entry, override, memory, extension):
+    _require(not entry.get("error") or override, "上游资料未取全或同名候选过多，请核对。")
+    found = _candidates(stem, entry, override)
+    if len(found) > 1 and memory and not override:
+        # Only an exact scope can disambiguate. Validate the IDs and air date in _resolve.
+        found = [row for row in found if row[0]["kind"] == "episode" and
+                 _in_scope(row[0], _release(stem, row[1]), extension, memory)]
     _require(len(found) == 1, "作品、标题或年份尚未唯一确定。")
-    candidate, text, season = found[0]
+    candidate, text, season, pending = found[0]
     kind, mid = _identity(candidate)
     _require(kind in ("episode", "movie") and _int(mid) and _int(candidate["year"], 1888),
              "候选类型、编号或首年不完整。")
@@ -239,7 +269,7 @@ def _choose(stem, entry, override):
     _safe(candidate["title"])
     if entry.get("mp") and not override:
         _require(_identity(entry["mp"]) == (kind, mid), "整理器识别的作品与候选冲突。")
-    return candidate, text, season
+    return candidate, text, season, pending
 
 
 def _location(candidate):
@@ -269,7 +299,7 @@ class _Release(NamedTuple):
     pattern: list
 
 
-_AMOUNT = r"\d{1,5}(?:\.\d{1,2}(?!\d))?"
+_AMOUNT = r"\d+(?:\.\d{1,2}(?!\d))?"
 _EXPLICIT = re.compile(r"(?<![a-z])(?:ep(?:isode)?|e)[. _-]*(" + _AMOUNT +
                        r")(?:(?:[~-]e?|e)(" + _AMOUNT + r"))?(?!\d)|"
                        r"(?<![a-z0-9])\d{1,2}x(\d{1,3})(?!\d)")
@@ -277,13 +307,19 @@ _CHAPTER = re.compile(r"第(" + _AMOUNT + r"|" + _NUM + r")[集话話]")
 _INTERVAL = re.compile(r"(\d+)\s*(?:[-~〜–—至到_+&,、|]|to|(?:\.\s*){2,})\s*(?:ep?|第)?\s*(\d+)")
 _BARE = re.compile(r"(?<![^\W_])(" + _AMOUNT + r")(?:[-~](" + _AMOUNT +
                    r"))?(?=(?:v\d+|fin|end)\b|[\W_]|$)")
-_NO_NUMBER = re.compile(_FRAMES + r"|(?<![a-z0-9])(?:19|20)\d{2}(?![a-z0-9])|(?<![a-z0-9])(?:360|480|540|720|1080|2160|4320)[pi]?"
+_HEIGHT = re.compile(r"360|480|540|720|1080|2160|4320")
+_NO_NUMBER = re.compile(_FRAMES + "|" + _YEAR.pattern +
                         r"|\b(?:\d{3,5}x\d{3,5}|[hx][. ]?26[45]|aac|dts|ddp?|flac|av1|vol|disc|cd|repack)"
                         r"(?:[. _-]*\d(?:\.\d)?)?\b|\b[0-9a-f]{8}\b|(?<!\d)[257]\.1\b")
 
 
 def _blank(match):
     return " " * len(match[0])
+
+
+def _outside_episodes(text):
+    # Keep offsets intact so a year in a marked episode cannot choose a remake.
+    return _CHAPTER.sub(_blank, _EXPLICIT.sub(_blank, text))
 
 
 def _key(raw):
@@ -298,7 +334,9 @@ def _release(stem, text):
     _require(not re.search(r"合集|全集|合辑|先行版|[(\[\s][上下][)\]]|(?:集|话|話)[上下]$|"
                            r"(?<![a-z])e(?:p)?\d+[a-d](?![a-z])", leaf),
              "范围或分片不明确。")
-    clean = _NO_NUMBER.sub(_blank, _TECH.sub(_blank, leaf))
+    clean = _TECH.sub(_blank, leaf)
+    outside = _outside_episodes(clean)
+    clean = _NO_NUMBER.sub(lambda m: _blank(m) if outside[m.start():m.end()] == m[0] else m[0], clean)
     clean = _SEGMENT.sub(_blank, clean)
     # Inspect both endpoints before the token matcher can backtrack to a single number.
     spans = list(_INTERVAL.finditer(_SEASON.sub(_blank, clean)))
@@ -316,6 +354,10 @@ def _release(stem, text):
         clean = re.sub(r"[总總]集篇\s+\d{1,2}(?![.\d])", _blank, clean)
     clean = re.sub(_SPECIAL, _blank, clean)
     bare = list(_BARE.finditer(clean))
+    for token in bare:
+        if any(_HEIGHT.fullmatch(n) for n in token.groups() if n):
+            _require(re.search(r"(?:^|\s)-\s*$", leaf[:token.start()]) and _PIXELS.search(leaf[token.end():]),
+                     "裸号与画质数字相同，缺少独立的发行号和画质标记。")
     others = chapters + bare
     _require(len(explicit) <= 1 and len(others) <= 1, "存在多组集号，需核对编号关系。")
     local = ()
@@ -366,12 +408,22 @@ def _ids(candidate, season, episodes):
 
 
 def _scope(c, release, extension):
-    return [c["kind"], c["media_id"], c["year"], release.pattern, extension]
+    # Ignore only a revision next to the number. Keep the issuer, folders and edition.
+    head, tail = release.pattern
+    tail = re.sub(r"^([\]话話集)]?)[ ._-]*(?:\[v\d+\]|v\d+(?=[\W_]|$))", r"\1", tail)
+    return [c["kind"], c["media_id"], c["year"], [head, tail], extension]
 
 
 def _single(release):
     return (not release.local and len(release.keys) == 1 and release.keys[0].isdecimal()
             and int(release.keys[0]) > 0)
+
+
+def _in_scope(candidate, release, ext, memory):
+    if not _single(release):
+        return False
+    scope = _scope(candidate, release, ext)
+    return any(rule["scope"] == scope for rule in memory)
 
 
 def _date(value):
@@ -437,7 +489,7 @@ def _group(c, group, keys, index):
     return _by_id(ids, index)
 
 
-def _resolve(candidate, entry, release, text, season, memory, extension):
+def _resolve(candidate, entry, release, text, season, memory, extension, pending):
     index = _index(candidate)
     override = entry.get("correction")
     if override:
@@ -462,7 +514,7 @@ def _resolve(candidate, entry, release, text, season, memory, extension):
     if confirmed is not None:
         _require(not local or confirmed == (season, local), "季内号和发行号指向不同集。")
         return confirmed
-    _require(not local and not _SEGMENT.search(text), "分段或并列编号缺少已核映射。")
+    _require(not pending and not local and not _SEGMENT.search(text), "分段或并列编号缺少已核映射。")
     markers = _BUNDLE.sub("", text)
     if re.search(_SPECIAL, markers) or "特典" in markers.rpartition("/")[0]:
         leaf = text.rsplit("/", 1)[-1]
@@ -473,8 +525,11 @@ def _resolve(candidate, entry, release, text, season, memory, extension):
     _require(all(k.isdecimal() for k in keys), "小数集缺少已核映射。")
     episodes = tuple(map(int, keys))
     mp = entry.get("mp")
+    continuous = season is None and any(int(k) > 1 for k in candidate["seasons"])
     if season is None:
         season = _continuous(candidate["seasons"], episodes)
+    if mp and _int(mp.get("season"), 2) and not continuous:
+        _require(mp["season"] == season, "整理器识别为后续季，季号不一致。")
     if mp and 16 not in candidate["genre_ids"]:
         _require(mp.get("season") in (None, season) and tuple(mp["episodes"]) == episodes,
                  "普通剧与整理器的识别结果不一致。")
@@ -518,12 +573,13 @@ def _video(path, stem, ext, entry, memory):
     if override is not None:
         _require(override and override["kind"] in ("episode", "movie", "extra") and _int(override["media_id"]),
                  "纠正的类型或作品编号无效。")
-    candidate, text, season = _choose(stem, entry, override)
+    candidate, text, season, pending = _choose(stem, entry, override, memory, ext)
     kind, mid = _identity(candidate)
     root, folder = _location(candidate)
     name = path.rsplit("/", 1)[-1]
     title = candidate["title"]
     label = _purpose(text)
+    _require(not pending or not label or override, "别名带有未核实的分段和附加标记。")
     if label == "unresolved":
         _require(override and override["kind"] == "extra", "特典或附加内容的用途待核。")
         label = "extras"
@@ -557,10 +613,10 @@ def _video(path, stem, ext, entry, memory):
              "剧场版须核对独立电影条目。")
     release = _release(stem, text)
     if not override and season is None and not entry.get("group") and re.search(r"[\u3400-\u9fff]篇(?![\u3400-\u9fff])", stem):
-        _require(_title_text(stem, {"title": title})[1] or
+        _require(_title_text(stem, {"title": title, "names": candidate.get("names", [])})[1] or
                  _remembered(memory, candidate, entry, release, ext),
                  "篇章别名缺少对应季的依据。")
-    season, episodes = _resolve(candidate, entry, release, text, season, memory, ext)
+    season, episodes = _resolve(candidate, entry, release, text, season, memory, ext, pending)
     label = _version(unicodedata.normalize("NFKC", path.rsplit(".", 1)[0]), text)
     if root == "anime":
         serial = f"S{season:02d}" + "-".join(f"E{n:02d}" for n in episodes)
@@ -669,29 +725,56 @@ def judge(files: list[File], facts: dict, memory: list[dict]) -> list[Verdict]:
     return _unique([_one(file, facts, memory) for file in files])
 
 
-def _source(file, facts):
+def _source(file, facts, memory=()):
     _safe(file.path, source=True)
     source, ext = file.path.rsplit(".", 1)
     stem = _normal(source)
     entry = facts[file.path]
-    candidate, text, season = _choose(stem, entry, entry.get("correction"))
+    candidate, text, season, _ = _choose(stem, entry, entry.get("correction"), memory, ext)
     _require(candidate["kind"] == "episode" and not _purpose(text), "不是剧集。")
     return candidate, _release(stem, text), ext, text, season
 
 
+def _eligible(entry, release, text, season):
+    choice = entry.get("correction") or {}
+    return (not entry.get("late_version") and not choice.get("accept_version") and
+            season != 0 and choice.get("season") != 0 and _single(release) and
+            not re.search(_SPECIAL, _BUNDLE.sub("", text)))
+
+
+def _reading(file, facts):
+    """The page may show a shared source number before a same-title choice is made."""
+    _safe(file.path, source=True)
+    stem = _normal(file.path.rsplit(".", 1)[0])
+    entry = facts[file.path]
+    options = set()
+    for candidate, text, season, _ in _candidates(stem, entry, entry.get("correction")):
+        if candidate["kind"] == "episode" and not _purpose(text):
+            release = _release(stem, text)
+            options.add(("-".join(release.keys), _eligible(entry, release, text, season)))
+    return options.pop() if len(options) == 1 else ("", False)
+
+
 def source_number(file: File, facts: dict) -> str:
     try:
-        _, release, _, _, _ = _source(file, facts)
-        return "-".join(release.keys)
+        return _reading(file, facts)[0]
     except (_Hold, KeyError, IndexError, ValueError, TypeError, AttributeError):
         return ""
+
+
+def rememberable(file: File, facts: dict) -> bool:
+    """Whether to offer the checkbox. A selected verdict is still required for memory_for."""
+    try:
+        return _reading(file, facts)[1]
+    except (_Hold, KeyError, IndexError, ValueError, TypeError, AttributeError):
+        return False
 
 
 def matches(file: File, facts: dict, rule: dict) -> bool:
     """For the preview list only. judge still checks dates, IDs, collisions and conflicts."""
     try:
-        candidate, release, ext, _, _ = _source(file, facts)
-        return _single(release) and rule["scope"] == _scope(candidate, release, ext)
+        candidate, release, ext, _, _ = _source(file, facts, [rule])
+        return _in_scope(candidate, release, ext, [rule])
     except (_Hold, KeyError, IndexError, ValueError, TypeError, AttributeError):
         return False
 
@@ -704,8 +787,7 @@ def memory_for(file: File, facts: dict, verdict: Verdict):
     try:
         entry = facts[file.path]
         candidate, release, ext, text, season = _source(file, facts)
-        if (entry.get("late_version") or (entry.get("correction") or {}).get("accept_version")
-                or not _single(release) or season == 0 or re.search(_SPECIAL, _BUNDLE.sub("", text))):
+        if not _eligible(entry, release, text, season):
             return None
         _require(_identity(candidate) == (verdict.kind, verdict.media_id), "作品不符。")
         _index(candidate)
