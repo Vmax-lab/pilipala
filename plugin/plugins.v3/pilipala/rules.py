@@ -34,8 +34,16 @@ def _require(ok, why):
         raise _Hold(why)
 
 
+_FULLWIDTH = str.maketrans(':/\\?*"<>|', '：／＼？＊＂＜＞｜')
+
+
+def _fold_path(text):
+    # NFKC must not turn an in-name fullwidth slash into a directory separator.
+    return "/".join(unicodedata.normalize("NFKC", p).replace("/", "／") for p in text.split("/"))
+
+
 def _normal(text):
-    return unicodedata.normalize("NFKC", text).translate(str.maketrans("【】", "[]")).casefold()
+    return _fold_path(text).translate(str.maketrans("【】", "[]")).casefold()
 
 
 def _safe(path, source=False):
@@ -44,8 +52,9 @@ def _safe(path, source=False):
         if source:
             name = re.sub(r"(?<!\S)#(?=\d{1,4}\b)", "", name)
         _require(name and not name.startswith(".") and name == name.strip() and not name.endswith(".")
-                 and name not in {"@recycle", "@eadir", "extrafanart"} and len(part.encode()) <= 255
-                 and not re.search(r'[\x00-\x1f\x7f-\x9f/\\?#:*"<>|]|%[\da-f]{2}', name)
+                 and name not in {"@recycle", "@eadir", "extrafanart", "／", "\\"} and len(part.encode()) <= 255
+                 and not re.search(r'[\\?:*"<>|]', part)
+                 and not re.search(r'[\x00-\x1f\x7f-\x9f#]|%[\da-f]{2}', name)
                  and not any(unicodedata.category(x) == "Cf" for x in name),
                  "路径包含不安全的名称或超长字段。")
 
@@ -132,7 +141,7 @@ def _purpose(text):
 
 def _title_text(stem, candidate):
     def normalized(names):
-        return {" ".join(_normal(name).split()) for name in names if name}
+        return {" ".join(_normal(name.replace("/", "／")).split()) for name in names if name}
 
     official = normalized([candidate["title"], *candidate.get("names", [])])
     exact = official | normalized(candidate.get("aliases", []))
@@ -141,6 +150,14 @@ def _title_text(stem, candidate):
     tokens = re.compile(r"[a-z0-9]+|[^\W_]")
     roots = {tuple(tokens.findall(n)) for n in bases}
     formal = {tuple(tokens.findall(n)) for n in official}
+    # A localized bilingual name may print the separator as × instead of a spaced x.
+    formal.update(tuple(tokens.findall(n.replace("×", " x "))) for n in official if "×" in n)
+    widths = {len(words) for words in formal if words}
+
+    def complete(words):
+        return words in formal or any(words[:i] in formal and words[i:] in formal
+                                      for i in widths if i < len(words))
+
     patterns = []
     for name in sorted(exact, key=lambda n: (-len(n), n)):
         parts = [re.escape(x) for x in tokens.findall(name)]
@@ -155,10 +172,10 @@ def _title_text(stem, candidate):
         spans[match.span()] = " ".join(match[0].split()) in exact
         found = list(tokens.finditer(match[0]))
         words = tuple(part[0] for part in found)
-        if candidate.get("kind") == "episode" and words not in formal:
+        if candidate.get("kind") == "episode" and not complete(words):
             # Keep a season attached to a title alias. An unnumbered arc needs a mapping.
             for cut in range(len(words) - 1, 0, -1):
-                if words[:cut] in roots:
+                if words[:cut] in roots or complete(words[:cut]):
                     start = found[cut].start()
                     if not _SEASON.fullmatch(match[0][start:found[-1].end()]):
                         pending = True
@@ -184,6 +201,12 @@ def _encloses(spans, other):
 def _titles(stem, candidates, override):
     """A literal enclosing title may disambiguate a suffix. Never fall back after a year conflict."""
     matches = [(c, *_title_text(stem, c)) for c in candidates]
+    if not override:
+        # A movie may match just one translation. Keep longer and crossing titles as contrary evidence.
+        series = [spans.keys() for c, _, spans, _ in matches if c.get("kind") == "episode"]
+        matches = [(c, text, spans, pending) for c, text, spans, pending in matches
+                   if not (c.get("kind") == "movie" and any(spans.keys() <= s for s in series)
+                           and (_SEASON.search(text) or _EXPLICIT.search(text) or _CHAPTER.search(text)))]
     ranges = {tuple(spans) for _, _, spans, _ in matches if spans}
     for candidate, text, spans, pending in matches:
         if override or (spans and all(_encloses(spans, other) for other in ranges)):
@@ -284,14 +307,13 @@ def _choose(stem, entry, override, memory, extension):
     kind, mid = _identity(candidate)
     _require(kind in ("episode", "movie") and _int(mid) and _int(candidate["year"], 1888),
              "候选类型、编号或首年不完整。")
-    _require(candidate["title"].strip() and "/" not in candidate["title"], "作品标准名不安全。")
-    _safe(candidate["title"])
+    _safe(candidate["title"].translate(_FULLWIDTH))
     if entry.get("mp") and not override:
         _require(_identity(entry["mp"]) == (kind, mid), "整理器识别的作品与候选冲突。")
     return candidate, text, season, pending
 
 
-def _location(candidate):
+def _location(candidate, title):
     movie = candidate["kind"] == "movie"
     genres = candidate.get("genre_ids")
     _require(movie or (isinstance(genres, list) and genres and all(_int(g) for g in genres)),
@@ -306,7 +328,7 @@ def _location(candidate):
         _require(existing and "/" not in folder and set(map(int, _ID.findall(_normal(folder)))) ==
                  {candidate["media_id"]}, "已有节目目录与作品编号不符。")
     else:
-        folder = f'{candidate["title"]} ({candidate["year"]}) [tmdbid={candidate["media_id"]}]'
+        folder = f'{title} ({candidate["year"]}) [tmdbid={candidate["media_id"]}]'
     return (existing[0] if existing else root), folder
 
 
@@ -596,9 +618,9 @@ def _video(path, stem, ext, entry, memory):
                  "纠正的类型或作品编号无效。")
     candidate, text, season, pending = _choose(stem, entry, override, memory, ext)
     kind, mid = _identity(candidate)
-    root, folder = _location(candidate)
+    title = candidate["title"].translate(_FULLWIDTH)
+    root, folder = _location(candidate, title)
     name = path.rsplit("/", 1)[-1]
-    title = candidate["title"]
     label = _purpose(text)
     _require(not pending or not label or override, "别名带有未核实的分段和附加标记。")
     if label == "unresolved":
@@ -638,7 +660,7 @@ def _video(path, stem, ext, entry, memory):
                  _remembered(memory, candidate, entry, release, ext),
                  "篇章别名缺少对应季的依据。")
     season, episodes = _resolve(candidate, entry, release, text, season, memory, ext, pending)
-    label = _version(unicodedata.normalize("NFKC", path.rsplit(".", 1)[0]), text)
+    label = _version(_fold_path(path.rsplit(".", 1)[0]), text).translate(_FULLWIDTH)
     if root == "anime":
         serial = f"S{season:02d}" + "-".join(f"E{n:02d}" for n in episodes)
         suffix = f" - {label}" if label else ""

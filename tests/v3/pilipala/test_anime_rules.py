@@ -958,8 +958,9 @@ def test_title_containment():
     crossing = tv(43, "信标 外传", 2023, [0, 20])
     for title, candidates in (
         ("晴海 信标", [short, dict(short, media_id=44, year=2021)]),
-        ("晴海 信标", [short, movie(45, short["title"], 2020)]),
         ("晴海 信标 外传", [short, crossing]),
+        ("晴海 信标 外传", [short, movie(45, long["title"], 2020)]),
+        ("晴海 信标 外传", [short, movie(45, crossing["title"], 2020)]),
         ("晴海 信标 外传 (2020)", [short, long]),
         ("晴海 信标 外传 [tmdbid=41]", [short, long]),
         ("晴海 信标-外传", [short, long]),
@@ -974,6 +975,76 @@ def test_title_containment():
         for items in (candidates, candidates[::-1]):
             v = run(f"{title} S01E03.mkv", items)
             assert v.action == "hold" and not v.dest, (title, v)
+
+
+def test_anime_title_punctuation():
+    ascii_marks = ':/\\?*"<>|'
+    full_marks = "：／＼？＊＂＜＞｜"
+    for mark, wide in zip(ascii_marks, full_marks):
+        name = f"云港{wide}日记"
+        path = f"原件{wide}目录/[星组] {name} S01E03.mkv"
+        for title in (name, f"云港{mark}日记"):
+            show = tv(45, title, 2017, [0, 5])
+            for choice in (None, dict(kind="episode", media_id=45, season=1, episodes=[3])):
+                v = run(path, [show], **({"correction": choice} if choice else {}))
+                assert (v.action, v.season, v.episodes) == ("episode", 1, (3,)), (path, v)
+                assert v.dest == f"{name} (2017) [tmdbid=45]/Season 01/{name} S01E03 - 星组.mkv", v
+                assert v.path == path and show["title"] == title
+                assert rules["source_number"](file(path), {path: dict(candidates=[show])}) == "3"
+            m = movie(46, title, 2018)
+            v = run(f"{name} (2018).mp4", [m])
+            assert v.action == "movie" and v.dest == f"{name} (2018) [tmdbid=46]/{name} - {name} (2018).mp4", v
+            v = run(f"{name} S01E02.mkv", [dict(show, genre_ids=[18])])
+            assert v.dest == f"{name} (2017) [tmdbid=45]/Season 1/{name} - {name} S01E02.mkv", v
+    show = tv(45, "云港:日记", 2017, [0, 5], ["Cloud Diary"])
+    assert run("Cloud Diary S01E03.mkv", [show]).dest.endswith("/云港：日记 S01E03.mkv")
+    assert run("Cloud Diary S01E03 [NCED].mkv", [show]).dest.startswith("云港：日记 (2017)")
+    assert run("云港：日记 第二季 - 03.mkv", [show]).action == "hold"
+    for mark in ':\\?*"<>|':
+        assert run(f"源{mark}目录/Cloud Diary S01E03.mkv", [show]).action == "hold"
+    for title in ("../逃逸", ".隐藏", "有#井号", "有%2f转义", "含\x00字符", "含\u202e字符", "字" * 84 + ":"):
+        assert run("Cloud Diary S01E03.mkv", [dict(show, title=title)]).action == "hold", title
+
+
+def test_anime_movie_homonyms():
+    for title in ("晴海 信标", "星河回声", "Echo Trail", "纸灯剧场", "春之桥"):
+        show = tv(47, title, 2022, [2, 12, 12])
+        cinema = movie(48, title, 2022)
+        for items in ([show, cinema], [cinema, show]):
+            for tag in ("S02E03", "第二季 - 03", "第 2 季/第3集", "Season 2/03", "2nd Season - 03"):
+                v = run(f"{title} {tag}.mkv", items)
+                assert (v.action, v.media_id, v.season, v.episodes) == ("episode", 47, 2, (3,)), v
+            for tag in ("03", "2022", "电影", "[1080p]", "第3章"):
+                assert run(f"{title} {tag}.mkv", items).action == "hold"
+            assert run(f"{title} S02E03.mkv", items, mp=cinema).action == "hold"
+            assert run(f"{title} S02E03.mkv", items + [dict(show, media_id=49)]).action == "hold"
+        single = tv(47, title, 2022, [0, 12])
+        for tag in ("第3集", "第3話", "EP03"):
+            assert run(f"{title} {tag}.mkv", [single, cinema]).media_id == 47
+
+
+def test_anime_bilingual_names():
+    for pair in ("雲海列車 Cloud Rail", "Cloud Rail 雲海列車", "Cloud.Rail 雲海列車"):
+        item = tv(50, "云海列车", 2019, [0, 12, 12], [pair, f"{pair} Season 2", f"{pair} 未知篇"])
+        item["names"] = ["云海列车", "雲海列車", "Cloud Rail"]
+        for title in (pair, f"{pair} Season 2"):
+            suffix = " - 06" if title.endswith("2") else " S02E06"
+            path = f"[组] {title}{suffix} [1080p].mkv"
+            v = run(path, [item])
+            assert (v.season, v.episodes) == (2, (6,)), (path, v)
+        translated = dict(item, aliases=[])
+        film = movie(52, "雲海列車", 2019)
+        for candidates in ([translated, film], [film, translated]):
+            assert run(f"{pair} S02E06.mkv", candidates).media_id == 50
+            assert run(f"{pair} 06.mkv", candidates).action == "hold"
+        assert run(f"{pair} 未知篇 S02E06.mkv", [item]).action == "hold"
+        assert run(f"{pair} Season 2 - 06.mkv", [dict(item, seasons={"1": item["seasons"]["1"]})]).action == "hold"
+    pair = "Star x Train 星際號"
+    item = tv(51, "星际号", 2020, [0, 12, 12], ["星際號", pair, pair + " Season 2"])
+    item["names"] = ["星际号", "Star x Train", "Star×Train 星際號"]
+    path = f"[组] {pair} Season 2 - 06 [1080p].mp4"
+    assert run(path, [item]).season == 2
+    assert run(path, [dict(item, names=item["names"][:2])]).action == "hold"
 
 
 def test_disc_directories_and_bonus_tags():
