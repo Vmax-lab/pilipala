@@ -77,11 +77,12 @@ def validate(cfg, lib):
             and (ldap['LdapServer'] == '127.0.0.1' or ldap['UseSsl'] is True or ldap['UseStartTls'] is True),
             '请检查 LDAP 参数和传输保护')
     folder(ol['base_path'])
-    inbox, films, shows = [folder(lib[k]) for k in ('incoming', 'movies', 'series')]
-    sample = films.parent / '_pilipala-check'
-    require(films.parent == shows.parent and len({films, shows, sample}) == 3 and
-            all(not p.is_relative_to(inbox) and not inbox.is_relative_to(p) for p in (films, shows, sample)),
-            '请分开来件、电影、剧集和验收目录')
+    inbox = folder(lib['incoming'])
+    roots = [folder(lib[k]) for k in ('movies', 'series', 'anime')]
+    roots.append(roots[0].parent / '_pilipala-check')
+    require(len({p.parent for p in roots}) == 1 and len({p.name.casefold() for p in roots}) == len(roots)
+            and all(not p.is_relative_to(inbox) and not inbox.is_relative_to(p) for p in roots),
+            '请分开来件、电影、剧集、番剧和验收目录')
     require(re.fullmatch('[A-Za-z0-9][A-Za-z0-9_.-]{0,47}', lib['storage']) and
             lib['storage'] not in ('EXACT_OPENLIST_STORAGE_ID', 'local', 'alist'), '请指定独立存储 ID')
     require(lib['jellyfin_key'] == EMPTY_KEY or re.fullmatch('[a-f0-9]{32}', lib['jellyfin_key']),
@@ -89,7 +90,7 @@ def validate(cfg, lib):
 
 
 def local_folders(lib):
-    return Path(lib['movies']).name, Path(lib['series']).name, '_pilipala-check'
+    return [Path(lib[k]).name for k in ('movies', 'series', 'anime')] + ['_pilipala-check']
 
 
 def prepare(lib, root):
@@ -144,10 +145,9 @@ def initialize(cfg):
 
 def directory_rules(lib):
     storage = lib['storage']
-    # v3 takes the first monitor's type as a hint. Keep it neutral; once
-    # identified, an exact TV match outranks the fallback movie directory.
+    # Manual transfers still use these defaults. Only the plugin may take incoming files.
     return [dict(name='Pilipala ' + key, media_type=kind, priority=i, storage=storage, library_storage=storage,
-                  download_path=lib['incoming'], library_path=lib[key], monitor_type='monitor',
+                  download_path=lib['incoming'], library_path=lib[key], monitor_type=None,
                   transfer_type='move', renaming=True, overwrite_mode='never', scraping=False,
                   library_type_folder=False, library_category_folder=False)
             for i, (kind, key) in enumerate([(None, 'movies'), ('电视剧', 'series')])]
@@ -176,6 +176,30 @@ def configure_mp(mp, ol, lib):
     storage = lib['storage']
     store = dict(id=storage, name='Pilipala', type='alist',
                  config=dict(url='http://127.0.0.1:5244', username=ol['username'], password=ol['password']))
+    def manual_only(current):
+        # Disable existing rules before loading the plugin. Do not silently
+        # inherit another watcher on the same input, including a parent path.
+        rules, rows = directory_rules(lib), []
+        inbox = Path(lib['incoming'])
+        for row in current or []:
+            if row.get('storage') == storage and row.get('download_path'):
+                src = Path(row['download_path'])
+                if src.is_relative_to(inbox) or inbox.is_relative_to(src):
+                    dst = Path(row.get('library_path') or '')
+                    expected = next((r for r in rules if Path(r['library_path']) == dst), None)
+                    require(src == inbox and expected and row.get('library_storage') == storage
+                            and (row.get('media_type') == expected['media_type'] or
+                                 (expected['media_type'] is None and row.get('media_type') == '电影'))
+                            and all(row.get(k, False) is False for k in ('library_type_folder', 'library_category_folder'))
+                            and all(row.get(k) == expected[k] for k in
+                                    ('transfer_type', 'renaming', 'overwrite_mode', 'scraping')),
+                            '来件目录有冲突的整理规则')
+                    rules.remove(expected)
+                    row = {**row, 'monitor_type': None}
+            rows.append(row)
+        return add(rows, rules, 'name')
+
+    setting('Directories', manual_only)
     setting('Storages', lambda old: add(old, [store], 'id'))
     setting('TransferExcludeWords', lambda old: old if SUBTITLES in (old or []) else [*(old or []), SUBTITLES])
     targets = {'movie': 'nfo poster backdrop logo disc banner thumb clearart landscape',
@@ -194,10 +218,6 @@ def configure_mp(mp, ol, lib):
         mp(path, {**plugin, 'enabled': True}, method='PUT')
     active = [p for p in mp('/plugin/', state='installed') if p['id'] == 'Pilipala']
     require(len(active) == 1 and active[0]['state'] is True, '本地插件未实际启用')
-
-    # Start watching only after storage, exclusions and the post-transfer hook are ready.
-    rules = directory_rules(lib)
-    setting('Directories', lambda old: add(old, rules, 'name'))
 
 
 def jellyfin(cfg, lib, output):
@@ -264,14 +284,17 @@ def libraries(jf, lib, probe):
             for f in folders:
                 if f['Name'] == name:
                     require(f['Locations'] == [location] and f['CollectionType'].lower() == kind
-                            and re.fullmatch('[a-f0-9]{32}', f['ItemId']), '已有库与预期不符')
+                            and re.fullmatch('[a-f0-9]{32}', f['ItemId']) and int(f['ItemId'], 16),
+                            '已有库与预期不符')
                     return f['ItemId']
             require(not attempt, '请核对 Jellyfin 库和目录')
             jf(path, {}, name=name, collectionType=kind, paths=location, refreshLibrary='false')
             created = True
 
-    films, shows, check = local_folders(lib)
-    public = [ensure('电影', films, 'movies'), ensure('剧集', shows, 'tvshows')]
+    films, shows, anime, check = local_folders(lib)
+    public = [ensure('电影', films, 'movies'), ensure('剧集', shows, 'tvshows'),
+              ensure('番剧', anime, 'tvshows')]
+    require(len(set(public)) == len(public), '观影库编号重复')
 
     def viewers():
         return {u['Id']: u['Policy'] for u in jf('/Users') if not u['Policy']['IsAdministrator']}
@@ -290,12 +313,14 @@ def libraries(jf, lib, probe):
     users = viewers()
     require(all(not p['EnableAllFolders'] for uid, p in users.items() if uid != probe), '普通用户权限未收窄')
     sample = ensure('验收', check, 'movies')
+    require(sample not in public, '验收库编号与观影库重复')
+    preview = public[:2] + [sample]
     for uid, policy in users.items():
-        allowed = [sample] if uid == probe else [x for x in policy['EnabledFolders'] if x != sample]
+        allowed = preview if uid == probe else [x for x in policy['EnabledFolders'] if x != sample]
         restrict(uid, policy, allowed)
     saved = viewers()
     require(saved.keys() == users.keys() and all(
-        not p['EnableAllFolders'] and ((p['EnabledFolders'] == [sample]) if uid == probe
+        not p['EnableAllFolders'] and ((set(p['EnabledFolders']) == set(preview)) if uid == probe
                                       else sample not in p['EnabledFolders'])
         for uid, p in saved.items()), '验收库权限未生效')
     return public, created

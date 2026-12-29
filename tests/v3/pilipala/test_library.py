@@ -193,7 +193,7 @@ def trial():
     with TemporaryDirectory() as tmp, store() as (_, remote):
         root = Path(tmp)
         (root / 'settings.json').write_text(json.dumps({'storage': 'alist', 'incoming': '/incoming',
-            'movies': '/media/Movies', 'series': '/media/Shows', 'jellyfin_key': 'fake'}))
+            'movies': '/media/Movies', 'series': '/media/Shows', 'anime': '/media/anime', 'jellyfin_key': 'fake'}))
         with patch.dict(os.environ, STRM_PREFIX=PREFIX), patch.object(plugin, 'CONFIG', root / 'settings.json'), \
              patch.object(plugin, 'LIBRARY', root / 'library'):
             t = Trial(root, remote)

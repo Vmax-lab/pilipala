@@ -146,13 +146,22 @@ async function redirect(r, playback) {
         const selected = wanted && wanted.trim() ? sources.filter(s => s.Id.toLowerCase() === wanted.toLowerCase()) : sources;
         if (playback) {
             r.headersOut['Content-Type'] = 'application/json';
-            if (!selected.length && sources.length)
-                return r.return(200, '{"MediaSources":[],"ErrorCode":"NoCompatibleStream"}');
+            const none = '{"MediaSources":[],"ErrorCode":"NoCompatibleStream"}';
+            const ids = selected.map(s => s.Id.toLowerCase());
+            if ((!ids.length && (sources.length || (wanted && wanted.trim()))) ||
+                ids.some((id, i) => !id || ids.indexOf(id) !== i)) return r.return(200, none);
             let result = {MediaSources: selected, PlaySessionId: r.variables.request_id};
-            if (!selected.some(s => (s.MediaStreams || []).some(m => m.Type === 'Video'))) {
+            if (!selected.length || !selected.every(s => (s.MediaStreams || []).some(m => m.Type === 'Video'))) {
                 const cold = await r.subrequest('/_native' + r.uri, {method: r.method, args: query});
                 if (cold.status !== 200) return r.return(cold.status >= 400 ? cold.status : 502);
                 result = JSON.parse(cold.responseText);
+                // Native GET can return every version, even for a specific MediaSourceId.
+                if (result.MediaSources && ids.length) {
+                    const rows = result.MediaSources.filter(s => ids.includes(s.Id.toLowerCase()));
+                    const got = rows.map(s => s.Id.toLowerCase());
+                    if (!got.length || got.some((id, i) => got.indexOf(id) !== i)) return r.return(200, none);
+                    result.MediaSources = rows;
+                }
             }
             const token = subtitleToken(r);
             const profiles = (body.DeviceProfile || {}).SubtitleProfiles || [];
