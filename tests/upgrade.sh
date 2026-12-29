@@ -12,6 +12,12 @@ tar -cf - deploy/compose.yaml deploy/media.env.example |
         compose() { docker compose --env-file media.env.example -p pilipala -f compose.yaml "$@"; }
         compose version
         compose config --images | sort >actual
+        compose config >resolved
+        test "$(grep -c "target: /library$" resolved)" = 3
+        awk " /target: \/library$/ {n=1; next}
+              n && /read_only: true/ {ro++}
+              n && /create_host_path: false/ {n=0; mounted++}
+              END {exit !(ro==2 && mounted==3)}" resolved
         printf "%s\n" jellyfin/jellyfin:12.4 jxxghp/moviepilot-v3:3.4.0 nginx:1.31.11-alpine openlistteam/openlist:v4.2.2 | cmp - actual
         export OPENLIST_DATA=/test/imported/data
         compose config | grep -q "source: /test/imported/data"

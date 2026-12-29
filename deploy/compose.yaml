@@ -28,7 +28,12 @@ services:
     volumes:
       - ${MEDIA_ROOT:?}/jellyfin:/config
       - ${MEDIA_ROOT:?}/cache:/cache
-      - ${MEDIA_ROOT:?}/library:/library:ro
+      - type: bind
+        source: ${MEDIA_ROOT:?}/library
+        target: /library
+        read_only: true
+        bind:
+          create_host_path: false
       - type: bind
         source: ${PILIPALA_DIR:-/etc/pilipala}/network.xml
         target: /config/config/network.xml
@@ -48,7 +53,12 @@ services:
       CDN_TO: ${CDN_TO:?}
     volumes:
       - ../gateway:/etc/nginx/templates:ro
-      - ${MEDIA_ROOT:?}/library:/library:ro
+      - type: bind
+        source: ${MEDIA_ROOT:?}/library
+        target: /library
+        read_only: true
+        bind:
+          create_host_path: false
 
   moviepilot:
     image: jxxghp/moviepilot-v3:${MOVIEPILOT_VERSION:?}
@@ -74,7 +84,11 @@ services:
       CDN_TO: ${CDN_TO:?}
     volumes:
       - ${MEDIA_ROOT:?}/moviepilot:/config
-      - ${MEDIA_ROOT:?}/library:/library
+      - type: bind
+        source: ${MEDIA_ROOT:?}/library
+        target: /library
+        bind:
+          create_host_path: false
       - ../plugin:/opt/pilipala:ro
       - type: bind
         source: ${PILIPALA_DIR:-/etc/pilipala}/pilipala.json

@@ -39,23 +39,41 @@ def valid(path):
                                       for p in path.parts)
 
 
+def publication(db, path):
+    from .intake import publication as verified
+    return verified(db, str(path))
+
+
 def episode(stem):
     meta = MetaInfoPath(Path(stem + '.mkv'))
     return re.sub(r'[. _-]+', '.', meta.name or '').casefold(), meta.begin_season, meta.begin_episode
 
 
+RELEASE = re.compile(
+    r'\[|【| - |(?:^|[^a-z])(?:v\d+|repack\d*|web|bd(?:rip)?|bluray|dvd|\d{3,4}p|4k|hdr\d*|[xh]26[45])'
+    r'(?![a-z0-9])', re.I)
+
+
 def target(sub, history):
     """Do not use a weaker match to break a tie between releases."""
     stem = base(sub)
-    hits = {dst for src, dst, _ in history if stem in (src.stem, dst.stem)}
+    hits = {dst for src, dst, _ in history if src.parent == sub.parent and stem == src.stem}
     if not hits:
+        hits = {dst for src, dst, _ in history if stem in (src.stem, dst.stem)}
+    # A version-qualified track needs its original release. Never infer
+    # a revision from an episode number or an unrelated edition.
+    if not hits and not RELEASE.search(stem):
         name, season, number = episode(stem)
         if name and season is not None and number is not None:
             hits = {dst for src, dst, _ in history if (name, season, number) in (episode(src.stem), episode(dst.stem))}
         if name and not hits:
             identity = resolve_media_identity(MediaChain().recognize_media(meta=MetaInfoPath(Path(stem + '.mkv'))))
             if all(identity):
-                hits = {dst for _, dst, key in history if key == identity and episode(dst.stem)[1:] == (season, number)}
+                hits = {dst for _, dst, key in history if key == identity and
+                        episode(dst.stem)[1:] == (season, number)}
+        if len(hits) == 1 and any(re.search(r'v\d+\b', p.stem, re.I)
+                                  for src, dst, _ in history if dst in hits for p in (src, dst)):
+            hits.clear()
     if len(hits) == 1:
         return hits.pop()
     logger.warning("字幕未匹配到唯一版本，保留原件")
@@ -250,19 +268,30 @@ class Pilipala(_PluginBase):
             raise FileNotFoundError
         if sum(self.video(p) and p.stem == path.stem for p in folder) != 1:
             raise FileExistsError
+        anime = path.is_relative_to(self.anime)
+        show = None
+        if anime or path.is_relative_to(self.shows):
+            show = local.parent.parent if re.fullmatch(r'(?i)Season[ ._-]*\d+', local.parent.name) else local.parent
+        link = self.strm(path)
+        fact = publication(db, path) if anime else None
+        if anime and (not fact or len(path.relative_to(self.anime).parts) != 3):
+            raise ValueError
         local.parent.mkdir(parents=True, exist_ok=True)
-        create(local, self.strm(path))
+        tracks.extend((p, f) for p, f in folder.items() if p.suffix.lower() in SUB and base(p) == path.stem)
+        if anime:
+            # The first scan must see this version's verified NFO and sidecars.
+            if not metadata(local, show, self.state, link, fact):
+                raise ValueError
+            hashes = subtitles(local, tracks, self.cloud, db)
+        create(local, link)
         # Publication and warming must survive a failed or interrupted scrape.
         if not row['signature']:
             self.jelly('/Library/Media/Updated', {'Updates': [{'Path': str(local), 'UpdateType': 'Created'}]})
             db.execute("UPDATE work SET signature='created' WHERE path=?", (row['path'],))
-        tracks.extend((p, f) for p, f in folder.items() if p.suffix.lower() in SUB and base(p) == path.stem)
-        hashes = subtitles(local, tracks, self.cloud, db)
-        show = None
-        if path.is_relative_to(self.shows):
-            show = local.parent.parent if re.fullmatch(r'(?i)Season[ ._-]*\d+', local.parent.name) else local.parent
-        if not metadata(local, show, self.state):
-            raise ValueError
+        if not anime:
+            hashes = subtitles(local, tracks, self.cloud, db)
+            if not metadata(local, show, self.state):
+                raise ValueError
         stamp = digest(repr((local.stat().st_mtime_ns, hashes, local.with_suffix('.nfo').stat().st_mtime_ns,
                              sorted((f.name, f.stat().st_mtime_ns) for f in (show or local.parent).iterdir()
                                     if not f.is_symlink() and f.stem in ('poster', 'tvshow', local.stem + '-poster')))).encode())
@@ -277,39 +306,80 @@ class Pilipala(_PluginBase):
                              AND (warm_after IS NULL OR warm_after<=?)""", (time(),)).fetchall()
         if not rows:
             return
-        pending = {str(self.local(Path(r['path']))): r for r in rows}
+        pending = {r['path']: r for r in rows}
+        targets = {self.strm(Path(p)).decode(): p for p in pending}
+        local = {str(self.local(Path(p))): p for p in pending}
+
+        def has_video(source):
+            return any(t.get('Type') == 'Video' for t in source.get('MediaStreams', []))
+
+        def unique(sources):
+            return all(len({s.get(field) for s in sources if s.get(field)}) == len(sources)
+                       for field in ('Id', 'Path'))
+
+        def done(job):
+            pending.pop(job, None)
+            db.execute('UPDATE work SET warm=0, warm_after=NULL WHERE path=?', (job,))
+
         start = 0
         while pending:
-            page = self.jelly('/Items?Recursive=true&IncludeItemTypes=Movie,Episode&Fields=Path,MediaStreams'
+            page = self.jelly('/Items?Recursive=true&IncludeItemTypes=Movie,Episode&Fields=Path,MediaStreams,MediaSources'
                               '&EnableImages=false&EnableUserData=false&SortBy=DateCreated&SortOrder=Descending'
                               f'&StartIndex={start}&Limit=100')
             for item in page['Items']:
                 if not self.enabled:
                     raise InterruptedError
-                job = pending.pop(item.get('Path'), None)
-                if not job:
-                    continue
-                path = job['path']
-                if not any(t['Type'] == 'Video' for t in item.get('MediaStreams', [])):
-                    # Hold run.lock through the gap, even for a fast reply or a new process.
-                    sleep(1)
-                    if not self.enabled:
-                        raise InterruptedError
-                    if job['warm_after'] is None:
-                        db.execute('UPDATE work SET warm_after=? WHERE path=?', (time() + 1800, path))
-                    else:
-                        db.execute('UPDATE work SET warm=2, warm_after=NULL WHERE path=?', (path,))
-                    result = self.jelly('/Items/' + item['Id'] + '/PlaybackInfo')
-                    if not any(t['Type'] == 'Video' for src in result['MediaSources'] for t in src['MediaStreams']):
+                # A single Episode can change its primary Path. Match each
+                # version by its own STRM target, never by position or bitrate.
+                sources = item.get('MediaSources') or []
+                matches = []
+                if sources:
+                    if not unique(sources):
                         continue
-                db.execute('UPDATE work SET warm=0, warm_after=NULL WHERE path=?', (path,))
+                    for source in sources:
+                        job = targets.get(source.get('Path'))
+                        if job in pending:
+                            matches.append((job, source))
+                elif item.get('Path') in local:
+                    job = local[item['Path']]
+                    if job in pending:
+                        matches.append((job, item))
+                cold = []
+                for job, source in matches:
+                    if has_video(source):
+                        done(job)
+                    else:
+                        cold.append((job, source))
+                if not cold:
+                    continue
+                # Jellyfin 12.4 probes all versions in one GET. Reserve the
+                # retry for the whole request, settle only verified sources.
+                sleep(1)
+                if not self.enabled:
+                    raise InterruptedError
+                for job, _ in cold:
+                    if pending.pop(job)['warm_after'] is None:
+                        db.execute('UPDATE work SET warm_after=? WHERE path=?', (time() + 1800, job))
+                    else:
+                        db.execute('UPDATE work SET warm=2, warm_after=NULL WHERE path=?', (job,))
+                result = self.jelly('/Items/' + item['Id'] + '/PlaybackInfo')['MediaSources']
+                if sources and not unique(result):
+                    continue
+                for job, source in cold:
+                    if sources:
+                        if any(s.get('Id') == source['Id'] and s.get('Path') == source['Path']
+                               and has_video(s) for s in result):
+                            done(job)
+                    elif (len(result) == 1 and has_video(result[0]) and
+                          result[0].get('Id', item['Id']) == item['Id']):
+                        done(job)
             start += len(page['Items'])
             if not full or not page['Items'] or start >= page['TotalRecordCount']:
                 break
         # Jellyfin defers file events. Give the index fifteen minutes to catch up.
         db.executemany('UPDATE work SET warm=2 WHERE path=?',
-                       [(r['path'],) for local, r in pending.items()
-                        if not Path(local).is_file() or time() - Path(local).stat().st_mtime > 900])
+                       [(job,) for name, job in local.items() if job in pending
+                        and (not Path(name).is_file() or time() - Path(name).stat().st_mtime > 900)])
 
     def tick(self):
         if not self.enabled:

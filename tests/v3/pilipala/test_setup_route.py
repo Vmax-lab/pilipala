@@ -11,9 +11,9 @@ from app.schemas.system import TransferDirectoryConf
 from app.schemas.types import MediaType
 
 
-def test_inbox_keeps_type_detection_and_matches_both_libraries():
+def test_inbox_has_no_automatic_route_but_keeps_both_manual_targets():
     rules = runpy.run_path('/snapshot/deploy/setup.py')['directory_rules'](
-        dict(storage='intake', incoming='/incoming', movies='/media/Movies', series='/media/Shows'))
+        dict(storage='intake', incoming='/incoming', movies='/media/Movies', series='/media/Shows', anime='/media/anime'))
     dirs = [TransferDirectoryConf(**r) for r in rules]
     assert len(dirs) == 2 and {d.download_path for d in dirs} == {'/incoming'}
     with patch.object(DirectoryHelper, 'get_dirs', return_value=dirs), \
@@ -22,5 +22,8 @@ def test_inbox_keeps_type_detection_and_matches_both_libraries():
                                     (MediaType.TV, 'Sample.S01E03.mkv', '/media/Shows')]:
             source = Path('/incoming') / leaf
             assert TransferDispatcher._get_monitor_media_type('intake', source) is None
-            result = DirectoryHelper().get_dir(SimpleNamespace(type=media), storage='intake', src_path=source)
+            assert not any(d.monitor_type for d in dirs)
+            args = dict(storage='intake', src_path=source)
+            assert DirectoryHelper().get_dir(SimpleNamespace(type=media), **args) is None
+            result = DirectoryHelper().get_dir(SimpleNamespace(type=media), include_unsorted=True, **args)
             assert result.library_path == target and result.overwrite_mode == 'never'

@@ -3,6 +3,7 @@
   "incoming": "/incoming",
   "movies": "/media/Movies",
   "series": "/media/Shows",
+  "anime": "/media/anime",
   "jellyfin_key": "REPLACE_WITH_LIBRARY_API_KEY",
   "sample_item": "REPLACE_WITH_JELLYFIN_SAMPLE_ITEM_ID",
   "sample_title": "REPLACE_WITH_TEST_METADATA_TITLE",

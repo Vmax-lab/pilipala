@@ -33,7 +33,7 @@
 
 ## 播放信息与字幕
 
-`GET/POST /Items/{id}/PlaybackInfo` 在验证用户和条目后优先使用已有视频流。没有视频流时才原样提交给 Jellyfin 探测。两条路径都将 HTTP 片源改为 `File`，允许直放和静态流，移除路径、转码 URL 和原始请求头。这样 Web 和 Desktop 会向本网关请求视频。流请求会再次复查权限、片源编号和 STRM 前缀。
+`GET/POST /Items/{id}/PlaybackInfo` 在验证用户和条目后逐个核对片源。指定版本只看该版本，未指定时所有版本都要有视频流，缺流才请 Jellyfin 探测。12.4 的 GET 可能返回同一集的全部版本，网关按条目中的片源编号再筛一次。指定编号重复或不属于此集时拒绝播放，多源的直链请求必须指定编号。两条路径都将 HTTP 片源改为 `File`，允许直放和静态流，移除路径、转码 URL 和原始请求头。这样 Web 和 Desktop 会向本网关请求视频。流请求会再次复查权限、片源编号和 STRM 前缀。
 
 内嵌轨标为 `Embed`。本地外挂只接受 `/library/` 下扩展名和编码匹配的 SRT、ASS、SSA、VTT。按客户端的 `SubtitleProfiles` 选择格式。只用标准 `MediaBrowser` 头或 `ApiKey` 中的 32 位十六进制令牌拼同源相对地址。`PlaybackInfo` 和成功的字幕响应均带 `Cache-Control: private, no-store`。外层代理也须禁记请求参数、头和跳转地址。
 
