@@ -77,6 +77,9 @@
 .pp-review :is(.pp-detail, .pp-preview) dl { grid-template-columns: 5em minmax(0, 1fr); gap: 6px; }
 .pp-review .pp-editor { padding-block-start: 14px; }
 .pp-review .pp-preview { padding: 14px; border-radius: 10px; background: var(--pp-tint); }
+.pp-review .pp-affected { margin: 0; padding-inline-start: 2em; list-style: decimal; }
+.pp-review .pp-affected li { padding-block: 7px; }
+.pp-review .pp-affected li + li { border-block-start: 1px solid var(--pp-line); }
 .pp-review .pp-field { gap: 4px; }
 .pp-review .pp-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr)); }
 .pp-review .pp-grid :is(.pp-check, p) { grid-column: 1 / -1; }

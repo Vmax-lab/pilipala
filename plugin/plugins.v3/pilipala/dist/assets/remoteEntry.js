@@ -150,18 +150,38 @@ function fields(row, form, work, change) {
       change({ first, pair: false, remember: false }), list.length ? '请核对标题和日期' : '暂无单集资料'))
     const next = Number(form.first) + 1
     if (form.first && table[next]) {
-      controls.push(check('同一文件还包含 ' + code(form.season, [next]), form.pair, pair => change({ pair })))
+      controls.push(check('同一文件还包含 ' + code(form.season, [next]), form.pair, pair => change({ pair, remember: false })))
     }
-    if (form.first) controls.push(check('只记住这个发行号', form.remember, remember => change({ remember })))
+    if (row.rememberable && form.kind === 'episode' && form.first && !form.pair) {
+      controls.push(check('以后这个字幕组按同样编法自动收', form.remember, remember => change({ remember })))
+    }
   }
   if (form.kind === 'ignore') controls.push(note('原文件留在来件目录，不入库。'))
   return controls
 }
 
+function completeMemory(memory) {
+  const text = value => typeof value === 'string' && value.trim() !== ''
+  return text(memory?.scope) && text(memory.next) && Array.isArray(memory.affected) && memory.affected.every(text)
+}
+function memoryView({ scope, next, affected }) {
+  return [
+    facts([['编法范围', scope], ['下一集', next]]),
+    affected.length ? h('h3', '一起收的文件 · ' + affected.length) : note('无其他待核文件'),
+    affected.length > 0 && h('ol', { class: 'pp-affected' }, affected.map(file => h('li', file))),
+    note('核实本条落点后生效。其他文件逐个核对，有变化的留在待核清单。'),
+  ]
+}
+function confirmation(pick, memory) {
+  if (pick.kind === 'ignore') return '确认留着不收'
+  if (pick.accept_version) return '确认收下另一版本'
+  if (!pick.remember) return '确认这一条'
+  return memory.affected.length ? '确认，并自动收另外 ' + memory.affected.length + ' 个' : '确认并记住编法'
+}
 function resultView(row, pick, work, preview, confirm) {
   const ignore = pick.kind === 'ignore'
   const original = row.mp?.season != null && row.mp.episodes?.length
-    ? code(row.mp.season, row.mp.episodes) : '原识别'
+    ? code(row.mp.season, row.mp.episodes) : row.number ? '原号 ' + row.number : '原识别'
   const target = { ignore: '留着不收', movie: '电影', extra: '附加' }[pick.kind]
     || code(pick.season, pick.episodes)
   const memory = preview.memory
@@ -172,15 +192,9 @@ function resultView(row, pick, work, preview, confirm) {
       h('p', episode(work, pick.season, n))),
     ignore ? note('只忽略这份原件，不移动文件。') : destinations(preview),
     preview.message && note(preview.message),
-    pick.remember && facts([
-      ['记忆范围', memory.scope],
-      ['影响文件', memory.affected.join('、') || '无其他待核文件'],
-      ['下一集', memory.next],
-    ]),
-    pick.remember && note('复核落点后生效。只记本条发行号，其他待核文件仍需选择。'),
+    ...(pick.remember ? memoryView(memory) : []),
     pick.accept_version && h('p', { class: 'pp-warning' }, '正在看的进度会从头开始'),
-    button(ignore ? '确认留着不收' : pick.accept_version ? '确认收下另一版本' : '确认这一条',
-           confirm, 'pp-primary'),
+    button(confirmation(pick, memory), confirm, 'pp-primary'),
   ])
 }
 
@@ -238,9 +252,8 @@ const Page = {
           state.error = result?.message || '暂时无法预览。请继续保留。'
         } else if (pick.kind !== 'ignore' && (!result.cloud || !result.local)) {
           state.error = '缺少完整落点。请继续保留。'
-        } else if (pick.remember && !(result.memory?.scope && result.memory.next &&
-                                      Array.isArray(result.memory.affected))) {
-          state.error = '缺少发行号的适用范围。请取消记忆后重新预览。'
+        } else if (pick.remember && !completeMemory(result.memory)) {
+          state.error = '编法预览不完整。请刷新重试，或取消勾选后只预览这一条。'
         } else {
           state.preview = result
         }
@@ -267,7 +280,7 @@ const Page = {
         : row.candidates[form.work]
       const pick = choice(row, form, work)
       return box('pp-editor', [
-        h('h3', row.late_version ? '处理后到版本' : '只改这一条'),
+        h('h3', row.late_version ? '处理后到版本' : form.remember ? '核对本季编法' : '只改这一条'),
         box('pp-grid', fields(row, form, work, change)),
         box('pp-actions', [
           button('预览', () => preview(pick), state.preview ? '' : 'pp-primary', !pick),
@@ -279,10 +292,15 @@ const Page = {
       ])
     }
     function item(row) {
+      const renamed = row.original_path && row.original_path !== row.path
       if (row.status === 'retry') {
         return h('article', { key: row.item_id }, [
           box('pp-row', [
-            box('pp-name', [h('strong', row.path), h('small', '片名资料暂时没取到，会自动再试，不用处理')]),
+            box('pp-name', [
+              h('strong', row.path),
+              renamed && h('small', '改名前 · ' + row.original_path),
+              h('small', '片名资料暂时没取到，会自动再试，不用处理'),
+            ]),
             h('span', { class: 'pp-tag' }, '等待资料'),
           ]),
         ])
@@ -300,7 +318,9 @@ const Page = {
         ]),
         active && box('pp-detail', [
           facts([
-            ['原路径', row.path], ['发行组', row.group], ['原始号', row.number || '未提供'],
+            [renamed ? '当前路径' : '原路径', row.path],
+            ...(renamed ? [['改名前', row.original_path]] : []),
+            ['发行组', row.group], ['原始号', row.number || '未提供'],
             ['MP 识别', recognition(row.mp)], ['依据', row.evidence || source],
             ['已有版本', row.versions?.join('、') || '暂无'], ['当前版本', row.label || '暂无'],
           ]),
@@ -313,7 +333,7 @@ const Page = {
     }
     function memories(list) {
       return h('details', { class: 'pp-memory' }, [
-        h('summary', '发行号记忆 · ' + list.length),
+        h('summary', '已记住的编法 · ' + list.length),
         note('撤销只影响以后的来件。已入库的文件保持原位。'),
         ...list.map(m => box('pp-record', [
           h('strong', String(m.scope)),
@@ -332,7 +352,7 @@ const Page = {
     return () => {
       const data = state.data
       const query = state.query.trim().toLowerCase()
-      const items = data?.items.filter(r => [r.path, r.reason, r.group].join(' ').toLowerCase().includes(query))
+      const items = data?.items.filter(r => [r.path, r.original_path, r.reason, r.group].join(' ').toLowerCase().includes(query))
       return shell([
         h('header', [
           h('h2', '待核番剧' + (data?.enabled ? ' · ' + data.items.length : '')),
