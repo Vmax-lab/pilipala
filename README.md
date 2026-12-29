@@ -58,7 +58,7 @@ docker run -d --name pilipala-test --network host \
 
 由装有 Python 3.12 的现有本地容器执行 [探测脚本](gateway/probe_playback.py)，它需经宿主网络访问网关。仅 `/data` 需要可写，容器内不要挂 Docker 套接字。运维预先用专门的普通观看账号登录，在容器已有的 `MEDIA_CONFIG` 所指的私有 JSON 中配置 `probe_token`。[会话接口](https://github.com/jellyfin/jellyfin/blob/v12.4/Emby.Server.Implementations/Session/SessionManager.cs#L2155)对普通账号隐藏了其他观众，所以仅请求 `/Sessions` 时用同一配置的 `jellyfin_key` 读取全站播放状态。目录、条目和播放都只用普通账号。看不到会话时中止抽查，播放中或暂停时让路。失效时由运维重新登录，不在定时任务里反复登录。
 
-把接收文本 JSON 的 HTTPS 告警地址单独放在 `/etc/pilipala/media-alert.url` 第一行，root 持有，权限 0600。配置好宿主机已有的 OpenList、工作容器名和要解析的域名后，用 `sh gateway/probe.sh` 单次验证。脚本用 flock 防重叠，调用容器内 nslookup，只传诊断结论。告警地址经环境传入。安装方按每 10 分钟一次安排，停用时撤该条调度，保留状态文件。
+播放告警、升级和每周提醒共用同一发送函数。在 `media.env` 里设置 `ALERT_FORMAT=json`（默认，要求 HTTP 2xx 且 JSON 回执的整数 `errcode` 为 0），或设为 `text`（适用于 ntfy，原句按 UTF-8 纯文本发送，任意 2xx 即成功）。把 HTTPS 告警地址单独放在 `/etc/pilipala/media-alert.url` 第一行，root 持有，权限 0600。配置好宿主机已有的 OpenList、工作容器名和要解析的域名后，用 `sh gateway/probe.sh --check` 单次验证，成功返回 0，失败返回 1，跳过返回 2，只显示本轮耗时。脚本用 flock 防重叠，调用容器内 nslookup，只传诊断结论。告警地址经环境传入。安装方按每 10 分钟一次安排，停用时撤该条调度，保留状态文件。
 
 抽查仅选有视频编码信息的条目。向网关取直链前预记 2 MB，只读开头 2,000,000 字节并要求 206 和正确范围。按北京时间一天 144 次，最多 288 MB 视频正文，累计超过 300 MB 时拒绝下一次。失败和中断不退回预记。这个数字不含协议开销和对端忽略 Range 产生的在途数据。连续三次失败通知一次，实读恢复后通知一次。拒绝和限流会退避。结果在 `/data/media-playback.json`，包括各步耗时、最近成功时间、连续失败次数、跳过原因和读取速度。跳过不计为恢复。
 

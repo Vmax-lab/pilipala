@@ -36,15 +36,23 @@ def request(url, headers=None, body=None):
 
 def alert(message):
     url = os.environ.get('MEDIA_ALERT_URL')
-    if not url:
+    fmt = os.getenv('ALERT_FORMAT', 'json')
+    if not url or not url.startswith('https://') or fmt not in ('json', 'text'):
         return False
-    body = json.dumps({'msgtype': 'text', 'text': {'content': message}}).encode()
+    if fmt == 'text':
+        content, body = 'text/plain; charset=utf-8', message.encode()
+    else:
+        content = 'application/json'
+        body = json.dumps({'msgtype': 'text', 'text': {'content': message}}).encode()
     try:
-        with request(url, {'Content-Type': 'application/json'}, body) as response:
+        with request(url, {'Content-Type': content}, body) as response:
             if not 200 <= response.status < 300:
                 return False
-            result = response.read(4096)
-            return not result or json.loads(result).get('errcode', 0) == 0
+            if fmt == 'text':
+                return True
+            result = response.read(4097)
+            code = json.loads(result).get('errcode') if len(result) <= 4096 else None
+            return type(code) is int and code == 0
     except (OSError, http.HTTPException, ValueError, AttributeError):
         return False
 
@@ -225,14 +233,18 @@ def window(path=STATE):
     return max(0, (state.get('slot', -1) + 1) * 600 - now)
 
 
-def main(path=STATE, sample_id=None):
+def main(path=STATE, sample_id=None, report=False):
     os.umask(0o077)
     with path.with_suffix('.lock').open('a') as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return
-        return run(path, int(time.time()), sample_id)
+        result = run(path, int(time.time()), sample_id)
+        if report and result is not None:
+            state = json.loads(path.read_text())
+            print('抽查成功' if result else '抽查失败', *(f'{k}={ms}ms' for k, ms in state['ms'].items()))
+        return result
 
 
 if __name__ == '__main__':
@@ -241,6 +253,16 @@ if __name__ == '__main__':
     signal.alarm(120)
     if len(sys.argv) == 1:
         main()
+    elif sys.argv[1] == 'notify':
+        signal.alarm(15)
+        sys.exit(0 if alert(os.environ['MEDIA_ALERT_MESSAGE']) else 1)
+    elif sys.argv[1] == '--check':
+        signal.alarm(36)
+        ok = main(report=True)
+        if ok is None:
+            print('本轮跳过，请检查播放状态、时段、退避或额度。')
+            sys.exit(2)
+        sys.exit(0 if ok else 1)
     elif sys.argv[1] == 'window':
         print(window())
     elif not re.fullmatch('[0-9a-f]{32}', sys.argv[1]) or not main(sample_id=sys.argv[1]):

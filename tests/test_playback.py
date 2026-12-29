@@ -52,6 +52,8 @@ class ProbeTests(unittest.TestCase):
         host, method, path, params = self.calls[-1]
         key = path.split('?')[0]
         if host == 'alerts.invalid':
+            if hasattr(self, 'receipt'):
+                return self.receipt()
             self.notifications.append(json.loads(params['body'])['text']['content'])
             return Reply(200, {'errcode': 0})
         if key in self.fail_at:
@@ -76,6 +78,41 @@ class ProbeTests(unittest.TestCase):
             probe.main(self.path)
         self.now += advance
         return json.loads(self.path.read_text())
+
+    def test_json_alert_default_requires_explicit_success(self):
+        for status, payload, expected in [(200, {'errcode': 0}, True), (200, {}, False),
+                (200, {'errcode': False}, False), (200, {'errcode': 1}, False), (204, b'', False),
+                (200, b'bad', False), (302, {'errcode': 0}, False)]:
+            self.receipt = lambda: Reply(status, payload)
+            self.assertEqual(probe.alert('一条提醒'), expected)
+            params = self.calls[-1][-1]
+            self.assertEqual(params['headers']['Content-Type'], 'application/json')
+            self.assertEqual(json.loads(params['body']), {'msgtype': 'text', 'text': {'content': '一条提醒'}})
+
+    def test_text_alert_uses_exact_utf8_and_only_2xx(self):
+        with patch.dict(os.environ, ALERT_FORMAT='text'):
+            for status in (200, 201, 204, 299, 300, 401, 502):
+                self.receipt = lambda: Reply(status, b'no JSON')
+                self.assertEqual(probe.alert('告警 "测试"\n原文'), 200 <= status < 300)
+                params = self.calls[-1][-1]
+                self.assertEqual(params['headers'], {'Content-Type': 'text/plain; charset=utf-8'})
+                self.assertEqual(params['body'], '告警 "测试"\n原文'.encode())
+        self.calls.clear()
+        with patch.dict(os.environ, ALERT_FORMAT='typo'):
+            self.assertFalse(probe.alert('未发送'))
+        self.assertFalse(self.calls)
+
+    def test_manual_check_reports_only_current_timings(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        with patch('time.time', return_value=self.now), redirect_stdout(StringIO()) as output:
+            self.assertTrue(probe.main(self.path, report=True))
+            self.assertIn('读取=', output.getvalue())
+            self.assertNotIn('private', output.getvalue())
+            with redirect_stdout(StringIO()) as again:
+                self.assertIsNone(probe.main(self.path, report=True))
+            self.assertNotIn('读取=', again.getvalue())
+        self.assertEqual(len(self.calls), 7)
 
     def test_upgrade_must_read_the_fixture_in_a_fresh_slot(self):
         self.items = []  # No random selection in upgrade mode.

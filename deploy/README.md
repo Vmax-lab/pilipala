@@ -87,7 +87,7 @@ sha256sum clip.mp4
 sh deploy/media-upgrade.sh check
 ```
 
-这条命令只检查。由运维配置每周一次，例如 `15 9 * * 1 sh /opt/pilipala/deploy/media-upgrade.sh check`，替换为实际路径。对照运行容器与 [Docker Hub](https://docs.docker.com/reference/api/hub/latest/) 官方通道，nginx 取 Alpine，其他取稳定默认通道。用镜像摘要找相同的精确版本标签。首 100 条内找不到、名单异常或请求失败时报告未知并返回非零，不推测版本。通过播放抽查使用的同一告警地址发送固定标签和版本。
+这条命令只检查。由运维配置每周一次，例如 `15 9 * * 1 sh /opt/pilipala/deploy/media-upgrade.sh check`，替换为实际路径。对照运行容器与 [Docker Hub](https://docs.docker.com/reference/api/hub/latest/) 官方通道，nginx 取 Alpine，其他取稳定默认通道。用镜像摘要找相同的精确版本标签。首 100 条内找不到、名单异常或请求失败时报告未知并返回非零，不推测版本。使用现有同步容器的本地镜像短暂运行同一份[播放告警发送函数](../README.md#播放抽查)，只发固定标签和版本。容器停止时也可用，镜像须留在本机。
 
 升级格式为 `sh deploy/media-upgrade.sh <组件> <版本>`，例如 `sh deploy/media-upgrade.sh openlist v4.2.10`。版本须经逐次审核，不能放入定时任务。先看官方迁移要求、[插件接口](../plugin/README.md#升级时核对)和[网关路由](../gateway/ROUTES.md)，用副本试装，准备旧镜像和私有配置的离线备份。确认备份及迁移空间充足。**先封闭新播放和写入入口**，停投来件，等整理、预读、对账和编辑操作结束，避开定时任务。窗口内保持关闭，含回退期间。脚本的锁只防止本工具和抽查重叠，不能隔离外部请求或回滚其他写者。
 

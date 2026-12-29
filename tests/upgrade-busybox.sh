@@ -48,9 +48,6 @@ case "$tool" in
                     */roundtrip) log roundtrip; [ "$fault" != return ] || exit 28; echo '"returned"' ;;
                     *) exit 1 ;;
                 esac ;;
-            *--data-binary*)
-                [ "$(cat)" = 'url = "https://test.invalid/PRIVATE_destination"' ] || exit 8
-                log notice; echo '{"errcode":0}' ;;
             *) exit 1 ;;
         esac
         exit 0 ;;
@@ -58,6 +55,17 @@ case "$tool" in
     *) exit 9 ;;
 esac
 case "$*" in
+    'inspect -f {{.Image}} library-worker') echo worker-image; exit ;;
+    'run '*)
+        cmp - "$BASE/gateway/probe_playback.py"
+        test "$MEDIA_ALERT_URL" = https://test.invalid/PRIVATE_destination
+        test -n "$MEDIA_ALERT_MESSAGE"
+        case "$*" in *' -e ALERT_FORMAT '*"worker-image -IB - notify") ;; *) exit 8 ;; esac
+        case "$fault" in
+            plaintext) test "$ALERT_FORMAT" = text ;;
+            *) test "$ALERT_FORMAT" = json ;;
+        esac
+        log notice; exit ;;
     'compose '*)
         shift 7
         op=$1
@@ -218,6 +226,16 @@ run check
 test "$rc" = 0
 grep -q 'openlist v4.2.2 / v4.3.0.*jellyfin 12.4 / 12.4.1.*nginx 1.31.11-alpine / 1.32.2-alpine.*moviepilot 3.4.0 / 3.4.2' out
 test "$(cat operations)" = notice
+setup nginx 1.32.2-alpine plaintext
+echo ALERT_FORMAT=text >>priv/media.env
+run check
+test "$rc" = 0
+test "$(cat operations)" = notice
+setup nginx 1.32.2-alpine bad-format
+echo ALERT_FORMAT=bad >>priv/media.env
+run check
+test "$rc" != 0
+test ! -s operations
 setup nginx 1.32.2-alpine registry
 run check
 test "$rc" != 0

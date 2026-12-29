@@ -16,17 +16,24 @@ set -a
 # shellcheck disable=SC1090
 . "$cfg"
 set +a
+ALERT_FORMAT=${ALERT_FORMAT-json}
+case "$ALERT_FORMAT" in json|text) ;; *) fail '请检查 ALERT_FORMAT。' ;; esac
+MEDIA_ALERT_URL=$(cat "$PILIPALA_DIR/media-alert.url")
+case "$MEDIA_ALERT_URL" in https://*) ;; *) fail '请检查告警地址。' ;; esac
+export MEDIA_ALERT_URL ALERT_FORMAT
 exec 9>"$PILIPALA_DIR/upgrade.lock"
 flock -n 9 || fail '已有维护任务。'
 
 compose() { $COMPOSE --env-file "$cfg" -p pilipala -f compose.yaml "$@"; }
 notify() {
     echo "$1"
-    url=$(cat "$PILIPALA_DIR/media-alert.url") || return 1
-    case "$url" in *[[:space:]]*|*\"*|*\\*) return 1;; https://*) ;; *) return 1;; esac
-    answer=$(printf 'url = "%s"\n' "$url" | curl -q -fs --config - --proto '=https' --max-time 12 \
-        -H 'Content-Type: application/json' --data-binary "{\"msgtype\":\"text\",\"text\":{\"content\":\"$1\"}}") || return 1
-    [ -z "$answer" ] || printf '%s' "$answer" | grep -Eq '"errcode"[[:space:]]*:[[:space:]]*0[[:space:]]*[,}]'
+    # The worker itself can be down. Use its installed image and the very same sender.
+    sender=$(docker inspect -f '{{.Image}}' "$WORKER_CONTAINER") || return 1
+    MEDIA_ALERT_MESSAGE=$1
+    export MEDIA_ALERT_MESSAGE
+    docker run --rm -i --pull never --network host --read-only --user 65534:65534 --cap-drop ALL \
+        -e MEDIA_ALERT_URL -e MEDIA_ALERT_MESSAGE -e ALERT_FORMAT --entrypoint python \
+        "$sender" -IB - notify <../gateway/probe_playback.py 2>/dev/null
 }
 healthy() {
     status=$(docker inspect -f '{{if .State.Running}}{{if .State.Health}}{{.State.Health.Status}}{{else}}running{{end}}{{end}}' "$1") || return 1
@@ -84,7 +91,7 @@ weekly() {
 
 # Share the normal probe's slot, credentials, viewer check and byte budget.
 probe() {
-    docker exec -i -e CDN_TO -e MEDIA_ALERT_URL "$WORKER_CONTAINER" python -IB - "$1" <../gateway/probe_playback.py 2>/dev/null
+    docker exec -i -e CDN_TO -e MEDIA_ALERT_URL -e ALERT_FORMAT "$WORKER_CONTAINER" python -IB - "$1" <../gateway/probe_playback.py 2>/dev/null
 }
 sample() {
     printf 'header = "X-API-KEY: %s"\n' "$token" |
@@ -154,8 +161,6 @@ valid_tag "$next" && valid_tag "$old" && [ "$next" != "$old" ] || fail '需要�
 secret "$PILIPALA_DIR/moviepilot.token" || fail '请检查验收凭据权限。'
 token=$(cat "$PILIPALA_DIR/moviepilot.token")
 case "$token" in ''|*[!a-zA-Z0-9._~-]*) fail '请检查验收凭据。';; esac
-MEDIA_ALERT_URL=$(cat "$PILIPALA_DIR/media-alert.url")
-export MEDIA_ALERT_URL
 dependencies || fail '账号同步或 LDAP 未就绪。'
 ready "$old" || fail '当前部署、版本或监听范围不符。'
 original=$id
