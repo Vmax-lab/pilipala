@@ -765,7 +765,9 @@ def _review_marks(path, stamp, entry, plan):
     size, mtime, _ = json.loads(stamp)
     rules = _rules()
     file = rules.File(str(path), size, str(mtime))
-    fields['number'] = rules.source_number(file, {str(path): entry})
+    evidence = {str(path): entry}
+    fields['number'] = rules.source_number(file, evidence)
+    fields['rememberable'] = not plan.get('late_version') and rules.rememberable(file, evidence)
     if plan.get('episode_ids'):
         numbers = '、'.join(f"S{plan['season']:02d}E{n:02d} 对应单集 {eid}"
                            for n, eid in zip(plan['episodes'], plan['episode_ids']))
@@ -785,10 +787,12 @@ def held(app):
             entry = json.loads(row['evidence'] or '{}')
             plan = json.loads(row['plan'] or '{}')
             path = Path(row['src']).relative_to(app.inbox)
-            items.append(dict(plan, **_review_marks(path, row['stamp'], entry, plan), id=row['id'], item_id=row['id'],
-                              path=str(path), actual=row['actual'],
-                              original_path=str(Path(row['original_src']).relative_to(app.inbox))
-                              if row['original_src'] else None,
+            original = Path(row['original_src']).relative_to(app.inbox) if row['original_src'] else None
+            marks = _review_marks(original or path, row['stamp'], entry, plan)
+            if original or row['status'] != 'hold':
+                marks['rememberable'] = False
+            items.append(dict(plan, **marks, id=row['id'], item_id=row['id'], path=str(path),
+                              original_path=str(original) if original else None, actual=row['actual'],
                               status=row['status'] if row['status'] in ('hold', 'retry') else 'uncertain',
                               reason=row['reason'] or '等待核实移动结果。', mp=entry.get('mp'),
                               candidates=entry.get('candidates', [])))
@@ -798,7 +802,10 @@ def held(app):
 def _scope(app, row):
     memory = json.loads(row['memory'])
     if 'offset' in memory and 'ids' in memory:
-        return _rules().memory_preview(memory)['scope']
+        offset = memory['offset']
+        first = min(int(n) for n in memory['ids'] if int(n) > 0 and int(n) + offset > 0)
+        return (f"{memory['label']}《{memory['title']}》原号 {first + offset} 起 → "
+                f"第 {memory['season']} 季第 {first} 集起")
     return f"{Path(row['src']).relative_to(app.inbox)}（旧版单号，已停用）"
 
 
@@ -865,6 +872,7 @@ def correct(app, item_id, media_id, kind, season, episodes, remember, *, confirm
                            (_json(plan), (LATE_MOVIE if kind == 'movie' else LATE) if versions else '已有版本变化，请重新核对。', item_id))
                 raise Hold('已有版本变化，请重新核对。')
             plan.update(late_version=late, versions=versions)
+            _require(not (remember and row['original_src']), '改名后的文件不能作为原始发行编法。')
             memory = _rules().memory_for(file, evidence, v) if remember else None
             _require(not remember or memory and kind == 'episode' and season and len(episodes) == 1,
                      '只可记住普通季的单集整数编法。')

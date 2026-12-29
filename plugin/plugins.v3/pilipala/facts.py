@@ -116,9 +116,11 @@ def _detail(api, kind, identity):
     _check(raw and raw['id'] == identity)
     field = 'name' if tv else 'title'
     alt = raw['alternative_titles']['results' if tv else 'titles']
-    names = {raw.get('original_'+field), *(r.get('title') for r in alt)}
+    names = {raw[field], raw.get('original_'+field)}
     names.update(r['data'].get(field) for r in raw.get('translations', {}).get('translations', []))
-    media = dict(kind=kind, media_id=identity, title=raw[field], aliases=sorted(filter(None, names)),
+    aliases = {r['title'] for r in alt if r.get('title')} - names
+    media = dict(kind=kind, media_id=identity, title=raw[field], names=sorted(filter(None, names)),
+                 aliases=sorted(aliases),
                  year=_year(raw.get('first_air_date' if tv else 'release_date')),
                  genre_ids=[g['id'] for g in raw.get('genres', [])], countries=raw.get('origin_country') or [])
     return media, raw['seasons'] if tv else []
@@ -191,7 +193,7 @@ def gather(files):
             source = _normalize(str(path.with_suffix('')))
             for kind, identity in sorted(hits):
                 basic, _ = session['basic'](api, kind, identity)
-                if any((key := _normalize(name)) and key in source for name in [basic['title'], *basic['aliases']]):
+                if any((key := _normalize(name)) and key in source for name in basic['names'] + basic['aliases']):
                     candidates.add((kind, identity))
             if len(candidates) > 20:
                 entry['error'] = TOO_MANY

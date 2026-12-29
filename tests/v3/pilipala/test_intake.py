@@ -138,7 +138,7 @@ def fixture():
         config.write_text(json.dumps(dict(storage='remote', incoming='/in', movies='/lib/Movies',
                                           series='/lib/Series', anime='/lib/Anime', jellyfin_key='fake')))
         rules = SimpleNamespace(File=File, judge=cloud.judge, memory_for=lambda *a: None,
-                                source_number=lambda *a: '')
+                                source_number=lambda *a: '', rememberable=lambda *a: True)
         def gather(files):
             return {f.path: {'candidates': [dict(SHOW)]} for f in files}
         with patch.dict(os.environ, STRM_PREFIX='http://127.0.0.1:9003/d/lab/'), \
@@ -250,8 +250,9 @@ def test_facts_preserve_original_ids_and_page_failure():
     client.search.total_pages = 1
     client.search.total_results = 1
     client.search.multi.return_value = [{'media_type': 'tv', 'id': 91, 'name': 'Demo'}]
-    client.tv.details.return_value = dict(id=91, name='Demo', original_name='Demo', first_air_date='2024-01-01',
-        origin_country=['JP'], genres=[{'id': 16}], alternative_titles={'results': [{'title': 'Demo One'}]},
+    client.tv.details.return_value = dict(id=91, name='Demo', original_name='Original', first_air_date='2024-01-01',
+        translations={'translations': [{'data': {'name': '译名'}}, {'data': {'name': ''}}]},
+        origin_country=['JP'], genres=[{'id': 16}], alternative_titles={'results': [{'title': 'Demo One'}, {'title': '译名'}, {'title': 'Demo'}]},
         seasons=[dict(season_number=0, episode_count=2)])
     client.season_obj.details.return_value = dict(season_number=0, episodes=[
         dict(id=701, season_number=0, episode_number=7, name="Special", air_date="2024-01-03"),
@@ -265,6 +266,7 @@ def test_facts_preserve_original_ids_and_page_failure():
         result = facts.gather(files)
         assert result[files[0].path]['mp']['media_id'] == 91
         row = result[files[0].path]['candidates'][0]
+        assert row['names'] == ['Demo', 'Original', '译名'] and row['aliases'] == ['Demo One']
         assert row['seasons']['0'] == {'7': 701, '8': 702}
         assert row['episode_details']['0']['7'] == dict(title='Special', date='2024-01-03')
         assert row['groups']['group1']['2']['1'] == [701, 702]
@@ -285,7 +287,7 @@ def test_intake_late_version_needs_separate_confirmation():
             held, = intake.held(app)
             assert held['late_version'] and held['reason'] == '这一集已经有了，另一个版本等你决定'
             assert 'S00E07' in held['evidence'] and '701' in held['evidence']
-            assert 'step_id' not in held
+            assert not held['rememberable'] and 'step_id' not in held
             assert not cloud.moves and not app.jelly.called
             args = (app, held['item_id'], 91, 'episode', 0, [7], False)
             assert not intake.correct(*args, actor='one')['ok']
@@ -727,7 +729,9 @@ def test_facts_filter_before_seasons_and_handle_year_search():
 
     def title(mid, **kwargs):
         alias = 'Demo' if mid == 10 else 'Other'
-        return dict(id=mid, name='Show'+str(mid), first_air_date='2024-01-01', genres=[{'id': 16}],
+        translated = 'Demo' if mid == 11 else 'Name'
+        return dict(id=mid, name='Show'+str(mid), translations={'translations': [{'data': {'name': translated}}]},
+                    first_air_date='2024-01-01', genres=[{'id': 16}],
                     alternative_titles={'results': [dict(title=alias)]}, seasons=[dict(season_number=1, episode_count=1)])
     host.tv.details.side_effect = title
     def season(tv_id, season_num):
@@ -742,9 +746,9 @@ def test_facts_filter_before_seasons_and_handle_year_search():
         chain.return_value.recognize_media.return_value = picked
         found = facts.gather(inputs)
         entry = found[inputs[0].path]
-        assert {c['media_id'] for c in entry['candidates']} == {10, 91}, entry
+        assert {c['media_id'] for c in entry['candidates']} == {10, 11, 91}, entry
         date.fromisoformat(entry['today'])
-        assert host.tv.details.call_count == 13 and host.season_obj.details.call_count == 2
+        assert host.tv.details.call_count == 13 and host.season_obj.details.call_count == 3
         query.total_pages, query.total_results = 7, 138
         no_year = File('Demo.S01E01.mkv', 2, '1')
         entry = facts.gather([no_year])[no_year.path]
@@ -900,7 +904,8 @@ def season_batch(count=12, loose=False):
             held = intake.held(app)
             assert len(held) == count and not cloud.requests, held[:1]
             anchor = next(r for r in held if r['path'] == cloud.name(29)[4:])
-            assert anchor['number'] == '29'
+            from app.plugins.pilipala import page
+            assert anchor['number'] == '29' and anchor['rememberable'] and page._item(app, anchor)['rememberable']
             args = (app, anchor['item_id'], 91, 'episode', 2, [5], True)
             yield app, cloud, args
 
@@ -918,7 +923,8 @@ def test_intake_remember_season_rechecks_each_listed_sibling_only_after_first_la
             assert result['ok'] and cloud.commits[0] == 5 and sorted(cloud.commits) == list(range(1, 13)), result
             assert not intake.held(app)
             memory, = intake.memories(app)
-            assert memory['scope'] == rule['scope']
+            assert 'Example' in memory['scope'] and '《Demo》' in memory['scope']
+            assert memory['scope'].endswith('原号 25 起 → 第 2 季第 1 集起'), memory
             assert all((cloud.name(n), True) in cloud.requests for n in range(25, 37))
             assert not intake.correct(*args, actor='admin', confirm=preview['preview_id'])['ok']
             assert intake.revoke(app, memory['id'], 'admin')['ok'] and not intake.memories(app)
@@ -983,6 +989,7 @@ def test_intake_relisted_source_and_second_preview_protect_renamed_file():
             assert not cloud.moves and set(cloud.files) == {MID}, failure
             row, = intake.held(app)
             assert row['path'] == MID[4:] and row['original_path'] == SRC[4:], row
+            assert not row['rememberable']
             assert all(cloud.requests) and len(cloud.requests) == (1 if failure in ('size', 'id') else 2)
 
 
@@ -1040,3 +1047,14 @@ def test_intake_subtitle_after_rename_keeps_release_name():
              patch.object(plugin, 'episode', side_effect=AssertionError('expected exact release')):
             matches = app.assignments(db, db.execute('SELECT * FROM work').fetchall(), False)
         assert matches[Path(DST)][0][0] == sub
+
+
+def test_intake_regular_number_does_not_make_special_rememberable():
+    from app.plugins.pilipala import rules
+
+    with fixture() as (app, cloud), patch.object(intake, '_rules', return_value=rules):
+        cloud.files = {'/in/[Example] Demo OVA 01.mkv': item('/in/[Example] Demo OVA 01.mkv')}
+        intake.round(app)
+        intake.round(app)
+        row, = intake.held(app)
+        assert row['status'] == 'hold' and row['rememberable'] is False
