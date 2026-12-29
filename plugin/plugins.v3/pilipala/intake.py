@@ -570,6 +570,24 @@ def round(app):
         return
 
 
+def _review_marks(path, entry, plan):
+    """Display literal release marks and verified IDs. These fields never drive a decision."""
+    fields = {}
+    if entry.get('release_team'):
+        fields['group'] = entry['release_team'] + '（MP 识别，待核）'
+    marks = re.findall(r'(?i)(?:S\d+E|OVA[ ._-]*|OAD[ ._-]*|SP[ ._-]*|(?<!\S)#)\d+(?:\.\d+)?(?:-E?\d+)?'
+                       r'|第\d+(?:\.\d+)?[集话話]', path.stem)
+    if marks:
+        fields['number'] = '、'.join(marks)
+    if plan.get('episode_ids'):
+        numbers = '、'.join(f"S{plan['season']:02d}E{n:02d} 对应单集 {eid}"
+                           for n, eid in zip(plan['episodes'], plan['episode_ids']))
+        fields['evidence'] = f"TMDB 剧集 {plan['media_id']} 的默认季表，{numbers}"
+    elif plan.get('action') == 'movie' and plan.get('media_id'):
+        fields['evidence'] = f"TMDB 电影 {plan['media_id']}"
+    return fields
+
+
 def held(app):
     if not app.enabled:
         return []
@@ -579,8 +597,9 @@ def held(app):
                              AND status IN ('hold','retry','moving','uncertain') ORDER BY seen""", (app.storage,)):
             entry = json.loads(row['evidence'] or '{}')
             plan = json.loads(row['plan'] or '{}')
-            items.append(dict(plan, id=row['id'], item_id=row['id'],
-                              path=str(Path(row['src']).relative_to(app.inbox)), actual=row['actual'],
+            path = Path(row['src']).relative_to(app.inbox)
+            items.append(dict(plan, **_review_marks(path, entry, plan), id=row['id'], item_id=row['id'],
+                              path=str(path), actual=row['actual'],
                               status=row['status'] if row['status'] in ('hold', 'retry') else 'uncertain',
                               reason=row['reason'] or '等待核实移动结果。', mp=entry.get('mp'),
                               candidates=entry.get('candidates', [])))

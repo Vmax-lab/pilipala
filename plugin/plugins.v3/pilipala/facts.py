@@ -105,6 +105,10 @@ def gather(files):
         entry = result[file.path]
         try:
             meta = MetaInfoPath(Path('/incoming') / path, force_video=True)
+            # Keep the release team separate from the optional TMDB episode group.
+            team = getattr(meta, 'resource_team', None)
+            if isinstance(team, str) and team.strip() and team in path.stem:
+                entry['release_team'] = team
             title = meta.name
             key = (title, meta.year, meta.type, meta.begin_season, meta.media_id)
             if key not in recognized:

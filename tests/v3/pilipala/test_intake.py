@@ -215,7 +215,7 @@ def test_intake_correction_single_use_and_disabled():
         assert not intake.correct(*args, confirm=preview['preview_id'], actor='one')['ok']
         assert cloud.moves == 1 and not intake.held(app)
         rule, = intake.memories(app)
-        assert 'pack/Demo.S00E07.mkv' in rule['scope'] and 'S00E07' in rule['scope']
+        assert rule['scope'] == preview['memory']['scope'] == 'pack/Demo.S00E07.mkv → TMDB 91 S00E07'
         assert intake.revoke(app, rule['id'], 'one')['ok'] and not intake.memories(app)
 
 
@@ -259,6 +259,8 @@ def test_intake_late_version_needs_separate_confirmation():
             intake.round(app)
             held, = intake.held(app)
             assert held['late_version'] and held['reason'] == '这一集已经有了，另一个版本等你决定'
+            assert held['number'] == 'S00E07' and 'S00E07' in held['evidence'] and '701' in held['evidence']
+            assert 'step_id' not in held
             assert not cloud.moves and not app.jelly.called
             args = (app, held['item_id'], 91, 'episode', 0, [7], False)
             assert not intake.correct(*args, actor='one')['ok']
@@ -595,3 +597,32 @@ def test_intake_alert_is_not_visible_ahead_of_the_review():
             assert seen == [(True, key, before, 0)], (mode, seen)
             assert reader.execute('SELECT status FROM intake').fetchone()[0] == status
             assert reader.execute('SELECT ref FROM transfer_alert').fetchone()[0] == key
+
+
+def test_intake_review_quotes_release_marks_without_selecting_a_group():
+    from app.plugins.pilipala import page
+
+    gather_records = facts.gather
+    with fixture() as (app, cloud):
+        src = '/in/pack/[Example] Demo OVA 01 #15.mkv'
+        cloud.files = {src: item(src)}
+        cloud.fail = 'hold'
+        meta = SimpleNamespace(name='Demo', year=2024, type=None, begin_season=1, media_id=None,
+                               episode_list=[1], resource_team='Example')
+        host = Mock()
+        host.search.page = host.search.total_pages = 1
+        host.search.total_results = 0
+        host.search.multi.return_value = []
+        with patch.object(facts, 'MetaInfoPath', return_value=meta), patch.object(facts, 'TmdbApi', return_value=host), \
+                patch.object(facts, 'MediaChain') as chain, patch.object(facts, 'gather', gather_records):
+            chain.return_value.recognize_media.return_value = None
+            intake.round(app)
+            intake.round(app)
+        held, = intake.held(app)
+        assert 'Example' in held['group'] and held['number'] == 'OVA 01、#15'
+        assert not held.get('evidence') and 'step_id' not in held
+        assert page._item(app, held)['number'] == held['number']
+        with closing(app.database()) as db:
+            evidence = json.loads(db.execute('SELECT evidence FROM intake').fetchone()[0])
+            assert 'group' not in evidence  # A release team is not a TMDB episode group.
+        assert not cloud.moves and host.search.multi.call_count == 1
