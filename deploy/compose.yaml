@@ -43,6 +43,7 @@ services:
       CDN_TO: ${CDN_TO:?}
     volumes:
       - ../gateway:/etc/nginx/templates:ro
+      - ${MEDIA_ROOT:?}/library:/library:ro
 
   moviepilot:
     image: jxxghp/moviepilot-v3:${MOVIEPILOT_VERSION:?}

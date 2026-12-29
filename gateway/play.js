@@ -34,8 +34,16 @@ function field(data, name) {
     return keys.length ? data[keys[0]] : null;
 }
 
+function localText(t) {
+    if (t.Type !== 'Subtitle' || t.IsExternal !== true || t.IsTextSubtitleStream !== true ||
+        typeof t.Path !== 'string' || !t.Path.startsWith('/library/') || /\.\.|\/\.?\/|[\x00-\x1f\\]/.test(t.Path)) return;
+    const ext = /\.(srt|ass|ssa|vtt)$/i.exec(t.Path);
+    const codec = String(t.Codec).toLowerCase().replace('subrip', 'srt').replace('webvtt', 'vtt');
+    if (ext && ext[1].toLowerCase() === codec) return codec;
+}
+
 function subtitle(r, sources) {
-    const m = /^\/Videos\/([\da-f-]+)\/([\w-]+)\/Subtitles\/(\d+)\/((\d+\/)?Stream\.\w+|subtitles\.m3u8)\/?$/i.exec(r.uri);
+    const m = /^\/Videos\/([\da-f-]+)\/([\w-]+)\/Subtitles\/(\d+)\/(?:(?:(\d+)\/)?Stream\.(\w+)|subtitles\.m3u8)\/?$/i.exec(r.uri);
     if (!m) return r.return(403);
     // Jellyfin 12.4 lets query selectors override the IDs and index in the route.
     const matches = ['itemid', 'mediasourceid', 'index'].every((name, i) => {
@@ -45,8 +53,62 @@ function subtitle(r, sources) {
     const source = sources.filter(s => s.Id.toLowerCase() === m[2].toLowerCase());
     if (!matches || source.length !== 1) return r.return(403);
     const tracks = (source[0].MediaStreams || []).filter(t => t.Index === Number(m[3]));
-    if (tracks.length !== 1 || tracks[0].Type !== 'Subtitle' || tracks[0].IsExternal !== true) return r.return(403);
-    return nativeRequest(r);
+    const ext = tracks.length === 1 && localText(tracks[0]);
+    const format = (m[5] || '').toLowerCase();
+    const override = field(r.args, 'format');
+    if (!ext || (override != null && override !== format)) return r.return(403);
+    r.variables.sidecar = tracks[0].Path;
+    // Jellyfin returns matching formats unchanged, even for a seek. A VTT time map needs conversion.
+    if ((ext === format || (ext === 'ssa' && format === 'ass')) &&
+        (format !== 'vtt' || field(r.args, 'addvtttimemap') == null)) return r.internalRedirect('/_sidecar.' + format);
+    const whole = format && !Number(m[4] || 0) && Object.keys(r.args).every(k =>
+        /^(apikey|itemid|mediasourceid|index|format)$/i.test(k) ||
+        (/^(start|end)positionticks$/i.test(k) && r.args[k] === '0'));
+    if (whole) r.variables.subtitle_key = [m[1].replace(/-/g, ''), m[2], tracks[0].Index, format].join(':').toLowerCase();
+    return r.internalRedirect('/_subtitle' + r.uri + (r.variables.args ? '?' + r.variables.args : ''));
+}
+
+// Only after Jellyfin has checked the user and item. Never reuse credentials for upstream downloads.
+function subtitleToken(r) {
+    const auth = r.headersIn.Authorization || '';
+    // Swiftfin's SDK sends unquoted fields in arbitrary order. Web quotes each field.
+    const token = /^MediaBrowser (?:\w+=(?:"[^"]*"|[^",]*),\s*)*Token=("?)([a-f0-9]{32})\1(?:,|$)/i.exec(auth);
+    if (token) return token[2];
+    const key = field(r.args, 'apikey');
+    return typeof key === 'string' && /^[a-f0-9]{32}$/i.test(key) ? key : '';
+}
+
+function clientSource(s, id, token, formats) {
+    // Web and Desktop open Http paths verbatim. File selects the authenticated static stream.
+    if (s.Protocol === 'Http') {
+        s.Protocol = 'File';
+        // Shim tests this flag before requesting the same static stream, even with remux disabled.
+        s.SupportsDirectPlay = s.SupportsDirectStream = true;
+    }
+    delete s.Path;
+    delete s.EncoderPath;
+    s.RequiredHttpHeaders = {};
+    s.SupportsTranscoding = false;
+    delete s.TranscodingUrl;
+    (s.MediaStreams || []).forEach(t => {
+        const external = localText(t);
+        delete t.Path;
+        delete t.DeliveryUrl;
+        if (t.Type !== 'Subtitle') return;
+        delete t.DeliveryMethod;
+        if (t.IsExternal === false) t.DeliveryMethod = 'Embed';
+        if (!external || !token || typeof s.Id !== 'string' || !/^[\w-]+$/.test(s.Id) || !Number.isInteger(t.Index) || t.Index < 0) return;
+        let format = external;
+        if (formats.length && !formats.includes(format)) {
+            if (format === 'ssa' && formats.includes('ass')) format = 'ass';
+            else if (formats.includes('vtt')) format = 'vtt';
+            else if (formats.includes('srt')) format = 'srt';
+            else return;
+        }
+        t.DeliveryMethod = 'External';
+        t.IsExternalUrl = false;
+        t.DeliveryUrl = '/Videos/' + id + '/' + s.Id + '/Subtitles/' + t.Index + '/0/Stream.' + format + '?ApiKey=' + token;
+    });
 }
 
 function info(r) {
@@ -86,10 +148,17 @@ async function redirect(r, playback) {
             r.headersOut['Content-Type'] = 'application/json';
             if (!selected.length && sources.length)
                 return r.return(200, '{"MediaSources":[],"ErrorCode":"NoCompatibleStream"}');
-            if (!selected.some(s => (s.MediaStreams || []).some(m => m.Type === 'Video')))
-                return nativeRequest(r);
-            selected.forEach(s => { s.SupportsTranscoding = false; });
-            return r.return(200, JSON.stringify({MediaSources: selected, PlaySessionId: r.variables.request_id}));
+            let result = {MediaSources: selected, PlaySessionId: r.variables.request_id};
+            if (!selected.some(s => (s.MediaStreams || []).some(m => m.Type === 'Video'))) {
+                const cold = await r.subrequest('/_native' + r.uri, {method: r.method, args: query});
+                if (cold.status !== 200) return r.return(cold.status >= 400 ? cold.status : 502);
+                result = JSON.parse(cold.responseText);
+            }
+            const token = subtitleToken(r);
+            const profiles = (body.DeviceProfile || {}).SubtitleProfiles || [];
+            const formats = profiles.filter(p => p.Method === 'External').map(p => p.Format === 'subrip' ? 'srt' : p.Format);
+            (result.MediaSources || []).forEach(s => clientSource(s, item.Id, token, formats));
+            return r.return(200, JSON.stringify(result));
         }
         if (selected.length !== 1) return r.return(404);
         const url = download(selected[0].Path, r.variables.library);

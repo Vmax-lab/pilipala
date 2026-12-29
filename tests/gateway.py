@@ -1,4 +1,5 @@
 """Real nginx runs beside these loopback fakes in a namespace without a NIC."""
+from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -14,8 +15,10 @@ PLAY = '/Videos/' + ITEM + '/stream.mkv'
 SUB = '/Videos/' + ITEM + '/' + ITEM + '/Subtitles/'
 SAMPLE = "合成 测试 (2)/A&B + It's a Test (合成).mp4"
 INFO = '/Items/' + ITEM + '/PlaybackInfo'
-TOKEN = 'PRIVATE_user'
-KEY = 'MediaBrowser Token="' + TOKEN + '"'
+TOKEN = '0123456789abcdef' * 2
+OTHER = TOKEN[::-1]
+KEY = 'MediaBrowser Client="Test", Device="Player", DeviceId="fixture", Version="1", Token="' + TOKEN + '"'
+SWIFT = 'MediaBrowser DeviceId=fixture, Token=' + TOKEN + ', Device=Test Device, Client=Swiftfin, Version=1.7.2'
 SIGN = 'PRIVATE_redirect'
 CALLS = []
 
@@ -51,11 +54,17 @@ class Handler(BaseHTTPRequestHandler):
                 return
             return self.reply(self.server.status, Location=self.server.target)
         path = urlsplit(self.path).path
+        if path == INFO and self.server.cold:
+            return self.reply(200, self.server.cold)
+        if '/Subtitles/' in path:
+            if self.server.sub_delay:
+                time.sleep(self.server.sub_delay)
+            return self.reply(self.server.sub_status, {'converted': path})
         if path == '/socket':
             return self.reply(101, Connection='Upgrade', Upgrade='websocket')
         if path == '/Users/Me' or path == '/Items/' + ITEM:
             query = parse_qs(urlsplit(self.path).query)
-            good = self.headers.get('Authorization') == KEY or query.get('ApiKey') == [TOKEN]
+            good = self.headers.get('Authorization') in (KEY, SWIFT) or query.get('ApiKey') in ([TOKEN], [OTHER])
             if self.server.legacy:
                 good |= self.headers.get('X-Emby-Token') == TOKEN or query.get('api_key') == [TOKEN]
             if not good:
@@ -66,12 +75,14 @@ class Handler(BaseHTTPRequestHandler):
         return self.reply(200, {'test': path, 'Path': LIBRARY + 'a', 'other': LIBRARY + 'b'})
 
 
-def fetch(path=PLAY, method='GET', auth=KEY, body=None, port=9002, **extra):
+def fetch(path=PLAY, method='GET', auth=KEY, body=None, port=9002, response_headers=None, **extra):
     c = HTTPConnection('127.0.0.1', port, timeout=9)
     try:
         h = {'Authorization': auth} if auth else {}
         c.request(method, path, body=body, headers={**h, **extra})
         r = c.getresponse()
+        if response_headers is not None:
+            response_headers.update(r.getheaders())
         return r.status, r.getheader('Location'), r.read()
     finally:
         c.close()
@@ -91,7 +102,9 @@ class Gateway(unittest.TestCase):
         CALLS.clear()
         self.jf.status = self.jf.detail = 200
         self.jf.policy = {'EnableMediaPlayback': True, 'IsDisabled': False}
+        self.jf.cold = None
         self.jf.legacy = False
+        self.jf.sub_status, self.jf.sub_delay = 200, 0
         self.jf.posted = None
         self.source = {'Id': ITEM, 'Path': LIBRARY + SAMPLE}
         self.jf.item = {'Id': ITEM, 'MediaSources': [self.source]}
@@ -164,6 +177,7 @@ class Gateway(unittest.TestCase):
                 self.assertNotIn('Range', headers)
                 self.assertEqual(headers.get('User-Agent'), 'Infuse/1')
             self.assertNotIn('PRIVATE_', str(CALLS[-1]))
+            self.assertNotIn(TOKEN, str(CALLS[-1]))
         self.jf.item['MediaSources'].pop()
         self.ol.target = self.ol.target.replace('origin.', 'video.')
         self.assertEqual(fetch('/Audio/' + ITEM + '/stream')[0], 302)
@@ -210,6 +224,7 @@ class Gateway(unittest.TestCase):
             self.assertEqual(CALLS[-1][:2], (5244, url))
             self.assertEqual(CALLS[-1][2]['Range'], 'bytes=0-99')
             self.assertNotIn('PRIVATE_', str(CALLS[-1]))
+            self.assertNotIn(TOKEN, str(CALLS[-1]))
 
     def test_encode_path_segments_exactly_once(self):
         for path in (SAMPLE, quote(SAMPLE), SAMPLE.replace(' ', '%20')):
@@ -240,13 +255,148 @@ class Gateway(unittest.TestCase):
                 self.assertEqual(fetch(address)[0], 302)
                 self.assertEqual([c[1] for c in CALLS[-3:-1]], ['/Users/Me', '/Items/' + ITEM])
 
+    def test_external_delivery_for_web_and_native_players(self):
+        track = dict(Index=2, Type='Subtitle', Codec='subrip', IsExternal=True, IsTextSubtitleStream=True,
+                     Path='/library/fixture.en.srt')
+        self.source.update(MediaStreams=[{'Type': 'Video'}, track])
+        for auth, query, formats, expected in [(KEY, '', ['vtt', 'ass'], 'vtt'),
+                                               (SWIFT, '', ['subrip', 'ass', 'ssa', 'vtt'], 'srt'),
+                                               (None, '?ApiKey=' + TOKEN, ['vtt', 'srt'], 'srt')]:
+            body = {'DeviceProfile': {'SubtitleProfiles': [{'Method': 'External', 'Format': f} for f in formats]}}
+            headers = {}
+            code, _, raw = fetch(INFO + query, 'POST', auth, json.dumps(body), response_headers=headers)
+            self.assertEqual(code, 200)
+            self.assertIn('no-store', headers['Cache-Control'])
+            self.assertNotIn(b'fixture.en.srt', raw)
+            self.assertEqual(raw.count(TOKEN.encode()), 1)
+            sub = json.loads(raw)['MediaSources'][0]['MediaStreams'][1]
+            self.assertEqual(sub['DeliveryMethod'], 'External')
+            self.assertFalse(sub['IsExternalUrl'])
+            url = SUB + '2/0/Stream.' + expected + '?ApiKey=' + TOKEN
+            self.assertEqual(sub['DeliveryUrl'], url)
+            if expected == 'vtt':
+                url = url.replace('.vtt', '.js')
+            before = len(CALLS)
+            self.assertEqual(fetch(url, auth=None)[0], 200)
+            expected_calls = ['/Users/Me', '/Items/' + ITEM]
+            if expected == 'vtt':
+                expected_calls.append(url.split('?')[0])
+            self.assertEqual([u.split('?')[0] for _, u, _ in CALLS[before:]], expected_calls)
+            self.jf.policy['EnableMediaPlayback'] = False
+            self.denied(403, url, auth=None)
+            self.jf.policy['EnableMediaPlayback'] = True
+        self.assertFalse(any(port == 5244 or '/PlaybackInfo' in u for port, u, _ in CALLS))
+
+    def test_subtitle_format_and_user_are_selected_per_request(self):
+        self.sidecar('/library/sample.ssa', 'ssa')
+        self.source['MediaStreams'].insert(0, {'Type': 'Video'})
+        profile = {'SubtitleProfiles': [{'Method': 'External', 'Format': 'ass'}]}
+        for auth, query, expected in [(KEY, '?ApiKey=' + OTHER, TOKEN), (None, '?ApiKey=' + OTHER, OTHER)]:
+            raw = fetch(INFO + query, 'POST', auth, json.dumps({'DeviceProfile': profile}))[2]
+            url = json.loads(raw)['MediaSources'][0]['MediaStreams'][1]['DeliveryUrl']
+            self.assertEqual(url, SUB + '6/0/Stream.ass?ApiKey=' + expected)
+            self.assertEqual(fetch(url, auth=None)[2], b'local text')
+
+    def test_subtitle_never_forwards_untrusted_paths_or_tokens(self):
+        sub = dict(Index=2, Type='Subtitle', Codec='srt', IsExternal=True, IsTextSubtitleStream=True,
+                   Path='/library/sample.srt', DeliveryUrl='https://other.invalid/file')
+        self.source['MediaStreams'] = [{'Type': 'Video'}, sub]
+        for change in [dict(Path='https://other.invalid/sample.srt'), dict(Path='//other.invalid/sample.srt'),
+                       dict(IsTextSubtitleStream=False), dict(Codec='dvdsub'), dict(Path=None)]:
+            self.source['MediaStreams'][1] = dict(sub, **change)
+            raw = fetch(INFO)[2]
+            self.assertNotIn(b'other.invalid', raw)
+            self.assertNotIn(b'DeliveryUrl', raw)
+            self.assertNotIn(TOKEN.encode(), raw)
+            self.denied(403, SUB + '2/Stream.srt')
+        self.source['MediaStreams'][1] = sub
+        self.jf.legacy = True
+        for q in ('?api_key=' + TOKEN, '?ApiKey=PRIVATE_bad%26x%3D1', '?ApiKey=a&ApiKey=b'):
+            raw = fetch(INFO + q, auth=None, **{'X-Emby-Token': TOKEN})[2]
+            self.assertNotIn(b'DeliveryUrl', raw)
+            self.assertNotIn(b'PRIVATE_', raw)
+        for invalid_id in ('../escape', None):
+            self.source['Id'] = invalid_id
+            self.assertNotIn(b'DeliveryUrl', fetch(INFO)[2])
+
+    def sidecar(self, path='/library/sample.srt', codec='subrip', index=6):
+        self.source['MediaStreams'] = [dict(Index=index, Type='Subtitle', IsExternal=True,
+                                           IsTextSubtitleStream=True, Path=path, Codec=codec)]
+        return SUB + str(index) + '/0/Stream.'
+
+    def test_local_subtitles_skip_probe_and_are_internal(self):
+        cases = [('A & B/字幕 #1.srt', 'subrip', 'srt', 'application/x-subrip'),
+                 ('sample.ass', 'ass', 'ass', 'text/x-ssa'), ('sample.ssa', 'ssa', 'ass', 'text/x-ssa'),
+                 ('sample.ssa', 'ssa', 'ssa', 'text/x-ssa'), ('sample.vtt', 'webvtt', 'vtt', 'text/vtt')]
+        for path, codec, target, mime in cases:
+            url = self.sidecar('/library/' + path, codec) + target
+            headers = {}
+            self.assertEqual(fetch(url, response_headers=headers), (200, None, b'local text'))
+            self.assertEqual(headers['Content-Type'], mime)
+            self.assertIn('no-store', headers['Cache-Control'])
+            self.assertEqual(fetch(url, Range='bytes=2-4'), (206, None, b'cal'))
+        self.assertEqual([u for _, u, _ in CALLS], ['/Users/Me', '/Items/' + ITEM] * (2 * len(cases)))
+        url = self.sidecar() + 'srt'
+        for path in [url.replace('/0/', '/1234/'), url + '?startPositionTicks=1234', url + '?DeviceId=viewer']:
+            self.assertEqual(fetch(path)[2], b'local text')
+        self.assertFalse(any('/Subtitles/' in u for _, u, _ in CALLS))
+        self.denied(404, '/_sidecar.srt')
+        self.denied(404, '/_subtitle' + SUB + '6/Stream.vtt')
+
+    def test_subtitle_file_boundaries_apply_before_conversion(self):
+        for path in ['/library-old/sample.srt', '/library/../library/sample.srt', '/library/sample.strm',
+                     '/library/link.srt', '/library/link/字幕 #1.srt', '/library/sample.ass', '/etc/file.srt']:
+            for fmt in ('srt', 'vtt'):
+                self.denied(403, self.sidecar(path) + fmt)
+        self.denied(403, self.sidecar() + 'vtt?Format=srt')
+        self.assertFalse(any('/Subtitles/' in u for _, u, _ in CALLS))
+
+    def test_cached_subtitle_checks_each_viewer_and_only_caches_200(self):
+        url = self.sidecar() + 'vtt?ApiKey='
+        self.jf.sub_status = 503
+        self.assertEqual(fetch(url + TOKEN, auth=None)[0], 503)
+        self.jf.sub_status = 200
+        first = fetch(url + TOKEN, auth=None)
+        self.assertEqual(first[0], 200)
+        self.denied(401, url + 'bad', auth=None)
+        self.jf.policy['EnableMediaPlayback'] = False
+        self.denied(403, url + OTHER, auth=None)
+        self.jf.policy['EnableMediaPlayback'] = True
+        self.jf.detail = 404
+        self.denied(404, url + OTHER, auth=None)
+        self.jf.detail = 200
+        self.assertEqual(fetch(url + OTHER, auth=None), first)
+        self.assertEqual([u for _, u, _ in CALLS[-2:]],
+                         ['/Users/Me?ApiKey=' + OTHER, '/Items/' + ITEM + '?ApiKey=' + OTHER])
+        self.sidecar('/library/link.srt')
+        self.denied(403, url + OTHER, auth=None)
+        self.assertEqual(sum('/Subtitles/' in u for _, u, _ in CALLS), 2)
+
+    def test_conversion_cache_lock_formats_and_offsets(self):
+        url = self.sidecar(index=7)
+        self.jf.sub_delay = 0.15
+        with ThreadPoolExecutor(4) as pool:
+            self.assertEqual(list(pool.map(lambda _: fetch(url + 'js')[0], range(4))), [200] * 4)
+        self.jf.sub_delay = 0
+        self.assertEqual(sum('/Subtitles/' in u for _, u, _ in CALLS), 1)
+        self.assertEqual(fetch(url + 'vtt')[0], 200)
+        self.assertEqual(fetch(url + 'vtt?StartPositionTicks=0')[0], 200)
+        self.assertEqual(sum('/Subtitles/' in u for _, u, _ in CALLS), 2)
+        for path in [url.replace('/0/', '/300/') + 'js', url + 'js?startPositionTicks=9',
+                     url + 'vtt?EndPositionTicks=12', url + 'vtt?AddVttTimeMap=true']:
+            for _ in range(2):
+                self.assertEqual(fetch(path)[0], 200)
+                self.assertEqual(CALLS[-1][1], path)
+        self.assertEqual(sum('/Subtitles/' in u for _, u, _ in CALLS), 10)
+
     def test_external_subtitle_only_including_ticks_and_playlist(self):
         self.source['MediaStreams'] = [{'Index': 0, 'Type': 'Video', 'IsExternal': True},
                                        {'Index': 1, 'Type': 'Subtitle', 'IsExternal': False},
-                                       {'Index': 2, 'Type': 'Subtitle', 'IsExternal': True},
+                                       {'Index': 2, 'Type': 'Subtitle', 'IsExternal': True, 'Codec': 'srt',
+                                        'IsTextSubtitleStream': True, 'Path': '/library/sample.srt'},
                                        {'Index': 3, 'Type': 'Subtitle'}]
         self.jf.item['MediaSources'].append(dict(self.source, Id='alt', MediaStreams=[]))
-        for tail in ['Stream.ass', '1234/stream.srt', 'subtitles.m3u8?segmentLength=8']:
+        for tail in ['Stream.ass', '1234/stream.vtt', 'subtitles.m3u8?segmentLength=8']:
             external = SUB + '2/' + tail
             self.denied(401, external, auth=None)
             self.jf.detail = 404
@@ -269,6 +419,48 @@ class Gateway(unittest.TestCase):
             self.source['Path'] = bad
             self.denied(502)
         self.assertFalse(any(c[0] == 5244 for c in CALLS))
+
+    def test_web_desktop_and_shim_use_the_gateway_for_strm(self):
+        streams = [{'Type': 'Video', 'Index': 0, 'Codec': 'h264'},
+                   {'Type': 'Subtitle', 'Index': 1, 'IsExternal': False, 'Codec': 'srt'}]
+        self.source.update(Protocol='Http', IsRemote=True, Container='mkv', RequiredHttpHeaders={'Authorization': 'PRIVATE_server'},
+                           EncoderPath='/library/sample.strm', TranscodingUrl='http://127.0.0.1:8097/private',
+                           MediaStreams=streams, SupportsDirectPlay=True, SupportsDirectStream=False,
+                           SupportsTranscoding=True)
+        self.jf.cold = {'MediaSources': [dict(self.source)], 'PlaySessionId': ITEM}
+        for hot in (True, False):
+            self.source['MediaStreams'] = streams if hot else []
+            with self.subTest(hot=hot):
+                code, _, raw = fetch(INFO, 'POST', body=json.dumps({'MediaSourceId': ITEM}))
+                self.assertEqual(code, 200)
+                for hidden in (LIBRARY, SAMPLE, '/library', 'PRIVATE_server', '127.0.0.1'):
+                    self.assertNotIn(hidden, json.dumps(json.loads(raw), ensure_ascii=False))
+                source = json.loads(raw)['MediaSources'][0]
+                # Web 12.4 and Desktop otherwise play the redacted Path as a URL.
+                self.assertFalse(source['Protocol'] == 'Http' and source['SupportsDirectPlay'])
+                self.assertTrue(source['SupportsDirectStream'])
+                self.assertFalse(source['SupportsTranscoding'])
+                self.assertEqual(source['MediaStreams'][1]['DeliveryMethod'], 'Embed')
+                self.assertNotIn('DeliveryUrl', source['MediaStreams'][1])
+        self.assertEqual(sum(url == INFO for _, url, _ in CALLS), 1)
+        self.source.update(MediaStreams=streams, SupportsDirectPlay=False)
+        direct = json.loads(fetch(INFO)[2])['MediaSources'][0]
+        self.assertTrue(direct['SupportsDirectStream'] and direct['SupportsDirectPlay'])
+        self.assertFalse(any(port == 5244 for port, _, _ in CALLS))
+
+    def test_client_static_urls_require_playback_permission(self):
+        for tail in ('stream.mkv?Static=true&mediaSourceId=' + ITEM + '&deviceId=fixture',
+                     'stream?Static=true&PlaySessionId=session&MediaSourceId=' + ITEM,
+                     'stream.?Static=true&mediaSourceId=' + ITEM):
+            url = f'/Videos/{ITEM}/' + tail
+            self.denied(401, url, auth=None)
+            self.denied(401, url + '&api_key=' + TOKEN, auth=None)
+            self.jf.policy['EnableMediaPlayback'] = False
+            self.denied(403, url + '&ApiKey=' + TOKEN, auth=None)
+            self.jf.policy['EnableMediaPlayback'] = True
+            self.assertEqual(fetch(url + '&ApiKey=' + TOKEN, auth=None, Range='bytes=0-')[0], 302)
+            self.assertNotIn(TOKEN, str(CALLS[-1]))
+        self.assertEqual(sum(port == 5244 for port, _, _ in CALLS), 3)
 
     def test_playback_info_hot_get_and_post(self):
         streams = [{'Type': 'Video', 'Index': 0, 'Codec': 'hevc'}, {'Type': 'Audio', 'Index': 1}]
