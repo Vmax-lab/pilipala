@@ -48,19 +48,22 @@ def _locations(app, data):
     return {'cloud': str(base / dest), 'local': str((LIBRARY / base.name / dest).with_suffix('.strm'))}
 
 
+def _rememberable(row):
+    # Intake checks the original release and scope. A selected season cannot turn an OVA into a regular file.
+    number = row.get('number')
+    return (row['status'] == 'hold' and not row.get('late_version') and row.get('rememberable') is True
+            and isinstance(number, str) and re.fullmatch(r'0*[1-9][0-9]*', number) is not None)
+
+
 def _item(app, row):
-    item = _select(row, 'item_id path status reason actual group number evidence versions step_id late_version '
+    item = _select(row, 'item_id path original_path status reason actual group number evidence versions step_id late_version '
                         'kind media_id season episodes label')
-    # Quote original marks for review only. Never use them to select a work, season or episode.
+    # Quote a group mark for display only. Source numbers always come from intake.
     if not item.get('group'):
-        mark = re.search(r'(?:^|/)\[([^\[\]/]+)\]', row['path'])
+        mark = re.search(r'(?:^|/)\[([^\[\]/]+)\]', row.get('original_path') or row['path'])
         if mark and not re.match(r'\d|bd|web|dvd|hevc|avc|[xh]26|ova|oad|sp\b', mark[1], re.I):
             item['group'] = mark[1] + '（原名标记，待核）'
-    if not item.get('number'):
-        marks = re.findall(r'(?i)(?:S\d+E|OVA[ ._-]*|OAD[ ._-]*|SP[ ._-]*|#)\d+(?:\.\d+)?(?:-E?\d+)?'
-                           r'|第\d+(?:\.\d+)?[集话話]', Path(row['path']).stem)
-        if marks:
-            item['number'] = '、'.join(marks)
+    item['rememberable'] = _rememberable(row)
     item.update(_locations(app, row))
     item['mp'] = _select(row.get('mp') or {}, 'title year kind media_id season episodes')
     item['candidates'] = [_select(c, 'kind media_id title year seasons season_years episode_details')
@@ -88,6 +91,8 @@ def _matches(row, pick):
         return not pick.episodes and not pick.remember and (pick.season is None or str(pick.season) in seasons)
     if pick.kind == 'movie':
         return pick.season is None and not pick.episodes and not pick.remember
+    if pick.remember and (not _rememberable(row) or not pick.season or len(pick.episodes) != 1):
+        return False
     table = seasons.get(str(pick.season), {})
     return (bool(pick.episodes) and all(table.get(str(n)) for n in pick.episodes)
             and (len(pick.episodes) == 1 or pick.episodes[1] == pick.episodes[0] + 1))
