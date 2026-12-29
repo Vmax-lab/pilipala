@@ -1,0 +1,38 @@
+#!/bin/sh
+# Runs inside an unnetworked Alpine test container. Docker is a local stub.
+set -eu
+export PILIPALA_DIR=/tmp/config PATH="/tmp:$PATH"
+mkdir "$PILIPALA_DIR"
+cd "$PILIPALA_DIR"
+cat >media.env <<'ENV'
+OPENLIST_CONTAINER=list-test
+WORKER_CONTAINER=viewer-test
+DNS_CHECK_HOST=dns.example.invalid
+CDN_TO=video.example.invalid
+ENV
+echo https://example.invalid/PRIVATE_alert >media-alert.url
+cat >/tmp/docker <<'STUB'
+#!/bin/sh
+set -eu
+case "$*" in
+    'exec list-test nslookup dns.example.invalid')
+        echo 'connection timed out'
+        exit 1 ;;
+    'exec -i -e MEDIA_ALERT_URL -e OPENLIST_DNS -e CDN_TO viewer-test python -IB -')
+        test "$MEDIA_ALERT_URL" = https://example.invalid/PRIVATE_alert
+        test "$OPENLIST_DNS" = timeout
+        test "$CDN_TO" = video.example.invalid
+        cmp - /tmpl/probe_playback.py
+        echo tick >>/tmp/ticks ;;
+    *) exit 7 ;;
+esac
+STUB
+chmod 700 /tmp/docker
+chmod 644 media-alert.url
+if sh /tmpl/probe.sh; then exit 2; fi
+chmod 600 media-alert.url
+(flock 8; sh /tmpl/probe.sh; :) 8</tmpl/probe.sh
+test ! -e /tmp/ticks
+sh /tmpl/probe.sh
+test "$(cat /tmp/ticks)" = tick
+echo 'BusyBox probe credentials, DNS and lock OK'

@@ -1,0 +1,207 @@
+"""Real nginx runs beside these loopback fakes in a namespace without a NIC."""
+from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from statistics import median
+from threading import Thread
+import time
+import unittest
+from urllib.parse import parse_qs, urlsplit
+
+LIBRARY = 'http://127.0.0.1:5244/d/lab/media/'
+ITEM = 'a' * 32
+PLAY = '/Videos/' + ITEM + '/stream.mkv'
+TOKEN = 'PRIVATE_user'
+KEY = 'MediaBrowser Token="' + TOKEN + '"'
+SIGN = 'PRIVATE_redirect'
+CALLS = []
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def reply(self, status, data=None, **headers):
+        body = json.dumps(data).encode() if data is not None else b''
+        self.send_response(status)
+        for k, v in headers.items():
+            self.send_header(k, v)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        CALLS.append((self.server.server_port, self.path, dict(self.headers)))
+        if self.server.server_port == 5244:
+            if self.server.delay:
+                time.sleep(6)
+                return
+            return self.reply(self.server.status, Location=self.server.target)
+        path = urlsplit(self.path).path
+        if path == '/socket':
+            return self.reply(101, Connection='Upgrade', Upgrade='websocket')
+        if path == '/Users/Me' or path == '/Items/' + ITEM:
+            query = parse_qs(urlsplit(self.path).query)
+            good = self.headers.get('Authorization') == KEY or query.get('ApiKey') == [TOKEN]
+            if self.server.legacy:
+                good |= self.headers.get('X-Emby-Token') == TOKEN or query.get('api_key') == [TOKEN]
+            if not good:
+                return self.reply(401, {'error': LIBRARY})
+            if path == '/Users/Me':
+                return self.reply(self.server.status, {'Policy': self.server.policy})
+            return self.reply(self.server.detail, self.server.item)
+        return self.reply(200, {'test': path, 'Path': LIBRARY + 'a', 'other': LIBRARY + 'b'})
+
+
+def fetch(path=PLAY, method='GET', auth=KEY, **extra):
+    c = HTTPConnection('127.0.0.1', 9002, timeout=9)
+    try:
+        h = {'Authorization': auth} if auth else {}
+        c.request(method, path, headers={**h, **extra})
+        r = c.getresponse()
+        return r.status, r.getheader('Location'), r.read()
+    finally:
+        c.close()
+
+
+class Gateway(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        for name, port in [('jf', 8097), ('ol', 5244)]:
+            srv = ThreadingHTTPServer(('127.0.0.1', port), Handler)
+            Thread(target=srv.serve_forever, daemon=True).start()
+            setattr(cls, name, srv)
+            cls.addClassCleanup(srv.server_close)
+            cls.addClassCleanup(srv.shutdown)
+
+    def setUp(self):
+        CALLS.clear()
+        self.jf.status = self.jf.detail = 200
+        self.jf.policy = {'EnableMediaPlayback': True, 'IsDisabled': False}
+        self.jf.legacy = False
+        self.source = {'Id': ITEM, 'Path': LIBRARY + 'tv%20test/%E4%BE%8B.mp4'}
+        self.jf.item = {'Id': ITEM, 'MediaSources': [self.source]}
+        self.ol.delay, self.ol.status = False, 302
+        self.ol.target = 'https://origin.example.invalid/a?Expires=4102444800&Signature=' + SIGN
+
+    def denied(self, status, *args, **kwargs):
+        code, location, body = fetch(*args, **kwargs)
+        self.assertEqual(code, status)
+        self.assertIsNone(location)
+        for marker in [LIBRARY, SIGN, TOKEN, '127.0.0.1']:
+            self.assertNotIn(marker.encode(), body)
+
+    def test_login_and_revocation_no_cache(self):
+        self.denied(401, auth=None)
+        self.denied(401, auth=KEY + 'bad')
+        self.jf.status = 403
+        self.denied(403)
+        self.jf.status = 200
+        self.jf.policy['IsDisabled'] = True
+        self.denied(403)
+        self.jf.policy = {}
+        self.denied(403)
+        self.jf.policy['EnableMediaPlayback'] = True
+        self.assertEqual(fetch()[0], 302)
+        self.jf.policy['EnableMediaPlayback'] = False
+        self.denied(403)
+        self.assertEqual(sum(c[0] == 5244 for c in CALLS), 1)
+
+    def test_item_not_visible_or_foreign_source(self):
+        self.jf.detail = 404
+        self.denied(404)
+        self.jf.detail = 200
+        self.denied(404, PLAY + '?mediaSourceID=foreign')
+        self.denied(400, PLAY + '?MediaSourceId=a&mediasourceid=b')
+        self.denied(400, PLAY + '?MediaSourceId=a&MediaSourceId=b')
+        self.assertFalse(any(c[0] == 5244 for c in CALLS))
+
+    def test_no_download_file_or_internal_endpoint(self):
+        for suffix in ['Download', 'file/', 'DOWNLOAD?ApiKey=' + TOKEN]:
+            self.denied(403, '/Items/' + ITEM + '/' + suffix)
+        self.denied(404, '/_check/Users/Me')
+        self.denied(405, PLAY, method='POST')
+        self.assertFalse(CALLS)
+
+    def test_token_format_decided_only_by_jellyfin(self):
+        for path, headers in [(PLAY + '?api_key=' + TOKEN, {}), (PLAY, {'X-Emby-Token': TOKEN})]:
+            self.jf.legacy = False
+            self.denied(401, path, auth=None, **headers)
+            self.jf.legacy = True
+            self.assertEqual(fetch(path, auth=None, **headers)[0], 302)
+        self.jf.legacy = False
+        self.assertEqual(fetch(PLAY + '?ApiKey=' + TOKEN, auth=None)[0], 302)
+
+    def test_head_range_multi_source_and_audio(self):
+        self.jf.item['MediaSources'].append({'Id': 'b', 'Path': LIBRARY + 'two.mp4'})
+        self.denied(404)
+        CALLS.clear()
+        for method in ['GET', 'HEAD']:
+            code, location, body = fetch(PLAY + '?MediaSourceId=b', method, Range='bytes=8-11',
+                                         Cookie='PRIVATE_cookie', **{'User-Agent': 'Infuse-Direct/1'})
+            self.assertEqual(code, 302)
+            self.assertEqual(location, self.ol.target.replace('origin.', 'video.'))
+            if method == 'HEAD':
+                self.assertEqual(body, b'')
+            self.assertEqual([url.split('?')[0] for _, url, _ in CALLS[-3:]],
+                             ['/Users/Me', '/Items/' + ITEM, '/d/lab/media/two.mp4'])
+            for _, _, headers in CALLS[-3:]:
+                self.assertNotIn('Range', headers)
+                self.assertEqual(headers.get('User-Agent'), 'Infuse/1')
+            self.assertNotIn('PRIVATE_', str(CALLS[-1]))
+        self.jf.item['MediaSources'].pop()
+        self.ol.target = self.ol.target.replace('origin.', 'video.')
+        self.assertEqual(fetch('/Audio/' + ITEM + '/stream')[0], 302)
+        self.assertEqual(CALLS[-1][1], '/d/lab/media/tv%20test/%E4%BE%8B.mp4')
+
+    def test_seek_always_rechecks(self):
+        elapsed = []
+        for offset in range(20):
+            start = time.monotonic()
+            self.assertEqual(fetch(Range=f'bytes={offset}-')[0], 302)
+            elapsed.append(1000 * (time.monotonic() - start))
+        self.assertEqual([url for _, url, _ in CALLS], [
+            '/Users/Me', '/Items/' + ITEM, '/d/lab/media/tv%20test/%E4%BE%8B.mp4'] * 20)
+        print(f'Loopback redirect, n=20, median={median(elapsed):.2f} ms, peak={max(elapsed):.2f} ms')
+
+    def test_openlist_timeout(self):
+        self.ol.delay = True
+        self.denied(502)
+
+    def test_unknown_domain_expired_or_no_redirect(self):
+        original = self.ol.target
+        for target in ['https://video.example.invalid.bad/a', 'http://origin.example.invalid/a',
+                       'https://origin.example.invalid@other.invalid/a', 'https://other.invalid/a',
+                       original.split('?')[0] + '?x-oss-date=20000101T000000Z&x-oss-expires=600',
+                       original.replace('4102444800', '1'), original.replace('4102444800', 'bad')]:
+            self.ol.target = target
+            self.denied(502)
+        self.ol.target = original
+        self.ol.status = 429
+        self.denied(429)
+        self.ol.status = 200
+        self.denied(502)
+
+    def test_prefix_and_parent_paths(self):
+        for bad in ['file:///file', LIBRARY[:-1] + '-alt/a', LIBRARY + '%2e%2e/file',
+                    LIBRARY + 'a%2f../file', LIBRARY + '%zz', LIBRARY + 'a?bad', LIBRARY + '../x']:
+            self.source['Path'] = bad
+            self.denied(502)
+        self.assertFalse(any(c[0] == 5244 for c in CALLS))
+
+    def test_no_internal_prefix_and_no_playback_probe(self):
+        for path in ['/Items/' + ITEM, '/Items/' + ITEM + '/PlaybackInfo', '/web/index.html',
+                     '/Videos/' + ITEM + '/b/Subtitles/1/Stream.srt', '/Items/a/Images/Primary']:
+            status, _, body = fetch(path, **{'User-Agent': 'Infuse-Direct/2'})
+            self.assertEqual(status, 200)
+            self.assertNotIn(LIBRARY.encode(), body)
+            self.assertEqual(CALLS[-1][1], path)
+            self.assertEqual(CALLS[-1][2]['User-Agent'], 'Infuse/2')
+        self.assertEqual(fetch('/socket', Upgrade='websocket', Connection='upgrade')[0], 101)
+        self.assertEqual(CALLS[-1][2]['Upgrade'], 'websocket')
+        self.assertEqual(len(CALLS), 6)
+
+
+if __name__ == '__main__':
+    unittest.main()
