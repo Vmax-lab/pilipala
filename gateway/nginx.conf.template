@@ -14,12 +14,25 @@ http {
     map $http_upgrade $connection_upgrade { default upgrade; '' ''; }
     map $http_user_agent $player {
         ~^Infuse-Direct/(.*) Infuse/$1;
+        ~^(.+),\s+\1$ $1;
         default $http_user_agent;
     }
     server {
+        listen 127.0.0.1:9003;
+        location / { return 403; }
+        location ~ ^/d/ {
+            limit_except GET { deny all; }
+            proxy_pass ${OPENLIST_ORIGIN};
+            proxy_pass_request_headers off;
+            proxy_set_header User-Agent $player;
+            proxy_set_header Range $http_range;
+            proxy_redirect https://${CDN_FROM}/ https://${CDN_TO}/;
+            proxy_read_timeout 5s;
+        }
+    }
+    server {
         listen 127.0.0.1:9002;
-        set $library "${OPENLIST_PREFIX}";
-        set $from_cdn "${CDN_FROM}";
+        set $library "${STRM_PREFIX}";
         set $to_cdn "${CDN_TO}";
         proxy_http_version 1.1;
         proxy_connect_timeout 3s;

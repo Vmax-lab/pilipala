@@ -6,7 +6,8 @@
 flowchart LR
     A[播放器] --> B[nginx + njs]
     B -->|用户和条目| C[Jellyfin]
-    B -->|请求 302| D[OpenList]
+    B -->|回环 9003| D[OpenList]
+    C -->|STRM 预读| B
     B -->|核对后的直链| A
     A -->|Range| E[获授权的媒体存储]
     D --> E
@@ -17,7 +18,7 @@ flowchart LR
 ## 网关试装
 
 1. Linux 宿主只把网关接到已有的 HTTPS 入口。Jellyfin 12.4 的 HTTP 服务仅绑定 `127.0.0.1:8097`，不对外发布。关闭用户转码、重封装和下载，关闭匿名访问，控制好受信代理和外部访问权限。先在独立端口验证，保留原入口。
-2. 将 [配置示例](deploy/media.env.example) 复制到仓库外的 `/etc/pilipala/media.env`。目录设为 0700，文件由 root 持有并设为 0600。文件会由 sh 读取，只填可信的简单赋值。OpenList 前缀应为固定数字地址、端口和 `/d/存储名/目录/`，末尾保留斜线。只允许两个精确 HTTPS 域名，旧域换到新域。只有一个时填同一域名。
+2. 将 [配置示例](deploy/media.env.example) 复制到仓库外的 `/etc/pilipala/media.env`。目录设为 0700，文件由 root 持有并设为 0600。文件会由 sh 读取，只填可信的简单赋值。将 `OPENLIST_ORIGIN` 设为只在本地可达的 OpenList 根地址，不带末尾斜线。`STRM_PREFIX` 必须为 `http://127.0.0.1:9003/d/存储名/目录/` 这样的完整前缀，末尾保留斜线。两端使用同一份新 STRM 目录，保留旧库供撤回。Jellyfin 需要与网关共用回环网络，建议按版本核准后用 `JELLYFIN_FFmpeg__probesize=50M`、`JELLYFIN_FFmpeg__analyzeduration=10M`，抽查多音轨与字幕。
 3. 在仓库顶层执行以下命令试装。挂载脚本和模板时只读，容器启动时由官方入口展开模板。
 
 ```sh
@@ -26,7 +27,7 @@ docker run -d --name pilipala-test --network host \
   -v "$PWD/gateway:/etc/nginx/templates:ro" nginx:1.31.11-alpine
 ```
 
-4. 通过 `127.0.0.1:9002` 验证匿名拒绝、已授权的播放和拖动。对 HTTPS 入口禁记请求参数、请求头与 Location，关闭重定向缓存。播放器也须在跨域跳转时丢弃登录头。签名链接有效期内无法由本地撤销，撤权会阻止取得下一条链接。只有完成独立试放才切换外层入口。
+4. 先确认 9003 只监听回环地址，绝不可转发到外网或未授权本地客户端。内部入口仅允许 `/d/` 下的 GET 和 HEAD，保留 Range，去除认证头。由这一处把 `CDN_FROM` 的 HTTPS 直链域名改为 `CDN_TO`，无需更换时两项填同一域名。对外的播放入口只接受 `CDN_TO`。通过 `127.0.0.1:9002` 验证匿名拒绝、已授权的播放和拖动。对 HTTPS 入口禁记请求参数、请求头与 Location，关闭重定向缓存。播放器也须在跨域跳转时丢弃登录头。签名链接有效期内无法由本地撤销，撤权会阻止取得下一条链接。只有完成独立试放才切换外层入口。
 5. 手工升级先备份配置和原镜像版本，替换版本后复跑测试与试放。撤回时切回保留的入口与旧配置，再停止试装容器。整个过程无需修改 Jellyfin 数据。
 
 ## 播放规则

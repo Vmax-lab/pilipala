@@ -8,7 +8,7 @@ import time
 import unittest
 from urllib.parse import parse_qs, urlsplit
 
-LIBRARY = 'http://127.0.0.1:5244/d/lab/media/'
+LIBRARY = 'http://127.0.0.1:9003/d/lab/media/'
 ITEM = 'a' * 32
 PLAY = '/Videos/' + ITEM + '/stream.mkv'
 INFO = '/Items/' + ITEM + '/PlaybackInfo'
@@ -31,6 +31,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Content-Length', str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def do_HEAD(self):
+        self.do_GET()
 
     def do_POST(self):
         self.server.posted = self.rfile.read(int(self.headers.get('Content-Length', 0)))
@@ -59,8 +62,8 @@ class Handler(BaseHTTPRequestHandler):
         return self.reply(200, {'test': path, 'Path': LIBRARY + 'a', 'other': LIBRARY + 'b'})
 
 
-def fetch(path=PLAY, method='GET', auth=KEY, body=None, **extra):
-    c = HTTPConnection('127.0.0.1', 9002, timeout=9)
+def fetch(path=PLAY, method='GET', auth=KEY, body=None, port=9002, **extra):
+    c = HTTPConnection('127.0.0.1', port, timeout=9)
     try:
         h = {'Authorization': auth} if auth else {}
         c.request(method, path, body=body, headers={**h, **extra})
@@ -190,8 +193,22 @@ class Gateway(unittest.TestCase):
         self.ol.status = 200
         self.denied(502)
 
+    def test_internal_strm_only_downloads(self):
+        for path in ['/', '/d', '/api/fs/list', '/d/../api/fs/get', '/d/%2e%2e/api/me']:
+            self.denied(403, path, port=9003)
+        self.denied(403, '/d/test.mp4', method='POST', port=9003)
+        self.assertFalse(CALLS)
+        for method in ('GET', 'HEAD'):
+            url = '/d/lab/media/A%20B/%E4%BE%8B.mp4'
+            status, target, _ = fetch(url, method=method, port=9003, Range='bytes=0-99',
+                                      Cookie='PRIVATE_cookie', **{'X-Emby-Token': TOKEN})
+            self.assertEqual((status, target), (302, self.ol.target.replace('origin.', 'video.')))
+            self.assertEqual(CALLS[-1][:2], (5244, url))
+            self.assertEqual(CALLS[-1][2]['Range'], 'bytes=0-99')
+            self.assertNotIn('PRIVATE_', str(CALLS[-1]))
+
     def test_prefix_and_parent_paths(self):
-        for bad in ['file:///file', LIBRARY[:-1] + '-alt/a', LIBRARY + '%2e%2e/file',
+        for bad in ['file:///file', LIBRARY.replace('9003', '5244') + 'a', LIBRARY[:-1] + '-alt/a', LIBRARY + '%2e%2e/file',
                     LIBRARY + 'a%2f../file', LIBRARY + '%zz', LIBRARY + 'a?bad', LIBRARY + '../x']:
             self.source['Path'] = bad
             self.denied(502)

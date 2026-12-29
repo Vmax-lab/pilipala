@@ -15,7 +15,8 @@ COPYFILE_DISABLE=1 tar -C gateway -cf - nginx.conf.template play.js probe.sh pro
     docker run --rm -i --network none -v "$templates:/tmpl" --entrypoint tar "$nginx" -xf - -C /tmpl
 docker run --rm -i --network none -v "$templates:/tmpl:ro" --entrypoint sh "$nginx" < tests/probe-busybox.sh
 id=$(docker run -d --network none -v "$templates:/etc/nginx/templates:ro" \
-    -e NGINX_ENVSUBST_OUTPUT_DIR=/etc/nginx -e OPENLIST_PREFIX=http://127.0.0.1:5244/d/lab/media/ \
+    -e NGINX_ENVSUBST_OUTPUT_DIR=/etc/nginx -e OPENLIST_ORIGIN=http://127.0.0.1:5244 \
+    -e STRM_PREFIX=http://127.0.0.1:9003/d/lab/media/ \
     -e CDN_FROM=origin.example.invalid -e CDN_TO=video.example.invalid "$nginx")
 docker run --rm -i --network "container:$id" "$python" python -IB - -v < tests/gateway.py ||
     { docker logs "$id" 2>&1 | grep -v -E 'PRIVATE_|[?]' >&2 || :; exit 1; }
