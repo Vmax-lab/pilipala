@@ -15,3 +15,4 @@ jobs:
           python-version: "3.12"
       - run: python -ISB tests/test_playback.py -v
       - run: sh tests/nginx.sh
+      - run: sh tests/plugin.sh

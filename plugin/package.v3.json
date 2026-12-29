@@ -1,0 +1,15 @@
+{
+  "Pilipala": {
+    "name": "本地直放库",
+    "description": "核对整理落点，在本地生成 STRM、字幕和图文，通知 Jellyfin 并预读新片。",
+    "labels": "媒体库,字幕",
+    "version": "1.0.0",
+    "icon": "scraper.svg",
+    "author": "pilipala",
+    "level": 1,
+    "system_version": ">=3.4.0,<4",
+    "history": {
+      "v1.0.0": "整理后增量入库，每晚对账。"
+    }
+  }
+}

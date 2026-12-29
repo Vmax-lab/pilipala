@@ -1,0 +1,328 @@
+"""MoviePilot v3 post-transfer plugin. The stock monitor owns all remote mutations."""
+import fcntl
+import json
+import os
+import re
+import sqlite3
+from collections import defaultdict
+from contextlib import closing
+from http.client import HTTPConnection
+from pathlib import Path
+from time import time
+from urllib.parse import quote
+
+from apscheduler.triggers.cron import CronTrigger
+from app.chain.media import MediaChain
+from app.modules.filemanager.storages.alist import Alist
+from app.schemas.file import FileItem
+from app.schemas.transfer import TransferInfo
+from app.schemas.types import EventType
+from app.sdk.config import settings
+from app.sdk.events import eventmanager
+from app.sdk.logging import logger
+from app.sdk.media import MetaInfoPath, resolve_media_identity
+from app.sdk.plugin import _PluginBase
+from app.sdk.queries import list_transfer_history
+
+from .files import SUB, base, create, digest, metadata, subtitles
+
+LIBRARY = Path('/library')
+CONFIG = Path('/run/secrets/pilipala.json')
+SKIP = {'@Recycle', '#recycle', '@eaDir', 'extrafanart'}
+
+
+def valid(path):
+    return path.is_absolute() and all(not p.startswith('.') and p not in SKIP and
+                                      not re.search(r'[\x00-\x1f\x7f-\x9f\\?#]|%[\da-fA-F]{2}', p)
+                                      for p in path.parts)
+
+
+def episode(stem):
+    meta = MetaInfoPath(Path(stem + '.mkv'))
+    return re.sub(r'[. _-]+', '.', meta.name or '').casefold(), meta.begin_season, meta.begin_episode
+
+
+def target(sub, history):
+    """Do not use a weaker match to break a tie between releases."""
+    stem = base(sub)
+    hits = {dst for src, dst, _ in history if stem in (src.stem, dst.stem)}
+    if not hits:
+        name, season, number = episode(stem)
+        if name and season is not None and number is not None:
+            hits = {dst for src, dst, _ in history if (name, season, number) in (episode(src.stem), episode(dst.stem))}
+        if name and not hits:
+            identity = resolve_media_identity(MediaChain().recognize_media(meta=MetaInfoPath(Path(stem + '.mkv'))))
+            if all(identity):
+                hits = {dst for _, dst, key in history if key == identity and episode(dst.stem)[1:] == (season, number)}
+    if len(hits) == 1:
+        return hits.pop()
+    logger.warning("字幕未匹配到唯一版本，保留原件")
+
+
+class Pilipala(_PluginBase):
+    plugin_name = '本地直放库'
+    plugin_desc = '核对整理落点，在本地生成 STRM、字幕和图文，通知 Jellyfin 并预读新片。'
+    plugin_icon = 'scraper.svg'
+    plugin_version = '1.0.0'
+    plugin_author = 'pilipala'
+    plugin_config_prefix = 'pilipala_'
+    auth_level = 1
+    enabled = False
+
+    def init_plugin(self, config=None):
+        self.enabled = False
+        if (config or {}).get('enabled') is not True:
+            return
+        self.state = self.get_data_path()
+        self.cfg = json.loads(CONFIG.read_text())
+        self.storage = self.cfg['storage']
+        self.inbox, self.movies, self.shows = roots = [Path(self.cfg[k]) for k in ('incoming', 'movies', 'series')]
+        self.prefix = os.environ['STRM_PREFIX']
+        if (not all(valid(p) for p in roots) or self.movies.parent != self.shows.parent or
+                self.movies == self.shows or any(p.is_relative_to(self.inbox) or self.inbox.is_relative_to(p)
+                                               for p in roots[1:]) or not self.storage or
+                not re.fullmatch(r'http://127\.0\.0\.1:9003/d/.+/', self.prefix) or not self.cfg['jellyfin_key']):
+            raise ValueError('请检查存储、目录、回环前缀与入库密钥')
+        with closing(self.database()) as db:
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS work(path TEXT PRIMARY KEY, src TEXT, size INTEGER, due INTEGER,
+                    rev INTEGER DEFAULT 1, signature TEXT, warm INTEGER, misses INTEGER DEFAULT 0);
+                CREATE TABLE IF NOT EXISTS tracks(path TEXT PRIMARY KEY, size INTEGER, mtime REAL, sha TEXT);
+                CREATE TABLE IF NOT EXISTS control(id INTEGER PRIMARY KEY, scan INTEGER, retry INTEGER, established INTEGER);
+                INSERT OR IGNORE INTO control VALUES(1,0,0,0);
+            """)
+        self.enabled = True
+
+    def database(self):
+        db = sqlite3.connect(self.state / 'library.sqlite', isolation_level=None)
+        db.row_factory = sqlite3.Row
+        return db
+
+    def video(self, path):
+        return (valid(path) and path.suffix.lower() in set(settings.RMT_MEDIAEXT) - {'.strm'}
+                and (path.is_relative_to(self.movies) or path.is_relative_to(self.shows)))
+
+    @eventmanager.register(EventType.TransferComplete)
+    def transferred(self, event):
+        if not self.enabled:
+            return
+        data = event.event_data
+        if not isinstance(data, dict):
+            data = data.model_dump()
+        if not data.get('transferinfo'):
+            return
+        info = TransferInfo.model_validate(data['transferinfo'])
+        dest = info.target_item
+        if (not info.success or info.overwrite_skipped or not dest or dest.type != 'file'
+                or dest.storage != self.storage or not self.video(Path(dest.path or ''))):
+            return
+        if not (data.get('fileitem') or info.fileitem):
+            return
+        src = FileItem.model_validate(data.get('fileitem') or info.fileitem)
+        origin = Path(src.path or '')
+        if src.storage != self.storage or not valid(origin) or not origin.is_relative_to(self.inbox):
+            return
+        with closing(self.database()) as db:
+            db.execute("""INSERT INTO work(path,src,size,due,warm) VALUES(?,?,?,?,1)
+                          ON CONFLICT(path) DO UPDATE SET src=excluded.src,size=excluded.size,
+                          warm=CASE WHEN src IS NULL AND signature IS NULL THEN 1 ELSE warm END,
+                          due=coalesce(due,excluded.due),rev=rev+1""",
+                       (dest.path, str(origin), src.size or dest.size, int(time()) + 60))
+
+    def entries(self, folder):
+        if folder not in self.cache:
+            directory = FileItem(storage=self.storage, path=str(folder), type='dir')
+            try:
+                rows = self.cloud.list(directory, refresh=True, strict=True)
+            except Exception as error:
+                raise ConnectionError from error
+            self.cache[folder] = {Path(f.path): f for f in rows if f.path and valid(Path(f.path))
+                                  and Path(f.path).parent == folder and Path(f.path).name == f.name}
+        return self.cache[folder]
+
+    def walk(self, folder):
+        for path, entry in self.entries(folder).items():
+            if not self.enabled:
+                raise InterruptedError
+            if entry.type == 'dir':
+                yield from self.walk(path)
+            else:
+                yield path, entry
+
+    def reconcile(self):
+        if self.enabled:
+            with closing(self.database()) as db:
+                db.executescript('''BEGIN IMMEDIATE;
+                    UPDATE work SET warm=1 WHERE warm=2;
+                    UPDATE control SET scan=scan+1;
+                    COMMIT;''')
+            self.tick()
+
+    def scan(self, db):
+        established, = db.execute("SELECT established FROM control").fetchone()
+        for root in (self.movies, self.shows):
+            for path, item in self.walk(root):
+                if self.video(path):
+                    db.execute("""INSERT INTO work(path,size,due,warm) VALUES(?,?,0,?)
+                               ON CONFLICT(path) DO UPDATE SET due=coalesce(due,0),misses=0""", (str(path), item.size, established))
+
+    def assignments(self, db, jobs, full):
+        sources = {Path(row['src']).parent for row in jobs if row['src']}
+        incoming = self.walk(self.inbox) if full else (p for d in sources for p in self.entries(d).items())
+        subs = [(p, f) for p, f in incoming if f.type == 'file' and p.suffix.lower() in SUB]
+        result = defaultdict(list)
+        if subs:
+            history = [(Path(r[0]), Path(r[1]), None) for r in db.execute('SELECT coalesce(src,path),path FROM work')]
+            page = 1
+            while True:
+                rows = list_transfer_history({'status': True}, {'page': page, 'count': 200})
+                history.extend((Path(r.src), Path(r.dest), (r.media_source, r.media_id)) for r in rows.items
+                               if r.src and r.dest and r.src_storage == r.dest_storage == self.storage
+                               and self.video(Path(r.dest)) and Path(r.src).is_relative_to(self.inbox))
+                if page * 200 >= rows.total:
+                    break
+                page += 1
+            for path, item in subs:
+                result[target(path, history)].append((path, item))
+        return result
+
+    def local(self, path):
+        if not self.video(path):
+            raise ValueError
+        file = LIBRARY / path.relative_to(self.movies.parent).with_suffix('.strm')
+        if file.resolve() != file:
+            raise ValueError
+        return file
+
+    def jelly(self, path, body=None):
+        with closing(HTTPConnection('127.0.0.1', 8097, timeout=75)) as conn:
+            headers = {'Authorization': 'MediaBrowser Token="' + self.cfg['jellyfin_key'] + '"',
+                       'Content-Type': 'application/json'}
+            conn.request('POST' if body else 'GET', path, json.dumps(body) if body else None, headers)
+            with conn.getresponse() as response:
+                if response.status not in (200, 204):
+                    raise ConnectionError
+                return json.loads(response.read() or b'{}')
+
+    def publish(self, db, row, tracks):
+        path = Path(row['path'])
+        local = self.local(path)
+        # OpenList caches each parent separately, including a newly created season.
+        for parent in reversed(path.parents):
+            if parent.is_relative_to(self.movies) or parent.is_relative_to(self.shows):
+                self.entries(parent)
+        folder = self.entries(path.parent)
+        video = folder.get(path)
+        if (not video or video.type != 'file' or (video.size or 0) <= 0
+                or (row['size'] and video.size != row['size'])):
+            if not row['misses']:
+                names = json.dumps(sorted(p.name for p in folder), ensure_ascii=False)
+                self.systemmessage.put(f'未核实目标 {path.name}，实际目录 {names}', level='warning')
+            raise FileNotFoundError
+        if sum(self.video(p) and p.stem == path.stem for p in folder) != 1:
+            raise FileExistsError
+        local.parent.mkdir(parents=True, exist_ok=True)
+        create(local, (self.prefix + quote(str(path.relative_to(self.movies.parent)))).encode())
+        tracks.extend((p, f) for p, f in folder.items() if p.suffix.lower() in SUB and base(p) == path.stem)
+        hashes = subtitles(local, tracks, self.cloud, db)
+        show = None
+        if path.is_relative_to(self.shows):
+            show = local.parent.parent if re.fullmatch(r'(?i)Season[ ._-]*\d+', local.parent.name) else local.parent
+        if not metadata(local, show, self.state):
+            raise ValueError
+        stamp = digest(repr((local.stat().st_mtime_ns, hashes, local.with_suffix('.nfo').stat().st_mtime_ns,
+                             sorted((f.name, f.stat().st_mtime_ns) for f in (show or local.parent).iterdir()
+                                    if not f.is_symlink() and f.stem in ('poster', 'tvshow', local.stem + '-poster')))).encode())
+        if stamp != row['signature']:
+            action = 'Modified' if row['signature'] else 'Created'
+            self.jelly('/Library/Media/Updated', {'Updates': [{'Path': str(local), 'UpdateType': action}]})
+        db.execute('UPDATE work SET signature=?,due=CASE WHEN rev=? THEN NULL ELSE due END,misses=0 WHERE path=?',
+                   (stamp, row['rev'], row['path']))
+
+    def warm(self, db, full):
+        # Indexing is asynchronous. Never repeat an uncertain read in the same pass.
+        rows = db.execute('SELECT path FROM work WHERE due IS NULL AND misses=0 AND warm=1').fetchall()
+        if not rows:
+            return
+        pending = {str(self.local(Path(row[0]))): row[0] for row in rows}
+        start = 0
+        while pending:
+            page = self.jelly('/Items?Recursive=true&IncludeItemTypes=Movie,Episode&Fields=Path,MediaStreams'
+                              '&EnableImages=false&EnableUserData=false&SortBy=DateCreated&SortOrder=Descending'
+                              f'&StartIndex={start}&Limit=100')
+            for item in page['Items']:
+                if not self.enabled:
+                    raise InterruptedError
+                path = pending.pop(item.get('Path'), None)
+                if not path:
+                    continue
+                db.execute('UPDATE work SET warm=2 WHERE path=?', (path,))
+                if not any(t['Type'] == 'Video' for t in item.get('MediaStreams', [])):
+                    result = self.jelly('/Items/' + item['Id'] + '/PlaybackInfo')
+                    if not any(t['Type'] == 'Video' for src in result['MediaSources'] for t in src['MediaStreams']):
+                        continue
+                db.execute('UPDATE work SET warm=0 WHERE path=?', (path,))
+            start += len(page['Items'])
+            if not full or not page['Items'] or start >= page['TotalRecordCount']:
+                break
+        db.executemany('UPDATE work SET warm=2 WHERE path=?', [(p,) for p in pending.values()])
+
+    def tick(self):
+        if not self.enabled:
+            return
+        with (self.state / 'run.lock').open('a') as lock, closing(self.database()) as db:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return
+            full, retry = db.execute('SELECT scan,retry FROM control').fetchone()
+            if time() < retry:
+                return
+            self.cache = {}
+            try:
+                self.cloud = Alist(self.storage)
+                self.warm(db, full)
+                if full:
+                    self.scan(db)
+                jobs = db.execute('SELECT * FROM work WHERE due<=?', (int(time()),)).fetchall()
+                tracks = self.assignments(db, jobs, full)
+                for row in jobs:
+                    if not self.enabled:
+                        return
+                    try:
+                        self.publish(db, row, tracks[Path(row['path'])])
+                    except (FileNotFoundError, FileExistsError, ValueError) as error:
+                        logger.warning(f'目标未就绪，保留待办 {Path(row["path"]).name} ({type(error).__name__})')
+                        delay = 300 if not row['misses'] else 1800
+                        db.execute('UPDATE work SET misses=misses+1,due=? WHERE path=? AND rev=?',
+                                   (None if row['misses'] >= 2 else int(time()) + delay, row['path'], row['rev']))
+                if full:
+                    db.execute('UPDATE control SET scan=scan-?, established=1', (full,))
+            except InterruptedError:
+                return
+            except Exception as error:
+                db.execute('UPDATE control SET retry=?', (int(time()) + 1800,))
+                logger.error(f'本地入库中断，半小时后再试 ({type(error).__name__})')
+            finally:
+                self.cache.clear()
+
+    def get_service(self):
+        return [{'id': 'PilipalaQueue', 'name': '直放入库待办',
+                 'trigger': CronTrigger(second=10, timezone=settings.TZ), 'func': self.tick},
+                {'id': 'PilipalaCheck', 'name': '直放库对账',
+                 'trigger': CronTrigger(hour=3, minute=20, timezone=settings.TZ), 'func': self.reconcile}]
+
+    def get_form(self):
+        return [{'component': 'VSwitch', 'props': {'model': 'enabled', 'label': '启用本地直放库'}}], {'enabled': False}
+
+    def get_state(self):
+        return self.enabled
+
+    def stop_service(self):
+        self.enabled = False
+
+    def get_page(self):
+        return []
+
+    def get_api(self):
+        return []

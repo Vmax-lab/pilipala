@@ -1,0 +1,7 @@
+{
+  "storage": "EXACT_OPENLIST_STORAGE_ID",
+  "incoming": "/incoming",
+  "movies": "/media/Movies",
+  "series": "/media/Shows",
+  "jellyfin_key": "REPLACE_WITH_LIBRARY_API_KEY"
+}

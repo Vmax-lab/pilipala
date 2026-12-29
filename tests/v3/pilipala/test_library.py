@@ -1,0 +1,612 @@
+"""These run inside the unmodified MoviePilot image without network access."""
+import json
+import os
+from contextlib import closing, contextmanager
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+from urllib.parse import quote
+
+import app.plugins.pilipala as plugin
+from app.modules.filemanager.storages.alist import Alist
+from app.monitor.snapshot import SnapshotStore
+from app.plugins.pilipala import Pilipala, files
+from app.schemas.file import FileItem
+from app.schemas.query import QueryPage, TransferHistorySnapshot
+from app.schemas.transfer import TransferInfo
+from app.schemas.types import EventType
+from app.sdk.events import Event
+from app.sdk.services import StorageHelper
+
+MOVIE = '/media/Movies/Test (2026)/合成 (2026).mkv'
+SHOW = '/media/Shows/Test Series (2026)/Season 01/Series S01E02.mp4'
+SRC = '/incoming/Original.2026.mkv'
+PREFIX = 'http://127.0.0.1:9003/d/lab/media/'
+
+
+def item(path, size=42):
+    p = Path(path)
+    return FileItem(storage='alist', type='file', path=str(p), name=p.name,
+                    extension=p.suffix[1:], size=size, basename=p.stem)
+
+
+class Remote:
+    """OpenList transport only. Exercise real MoviePilot storage methods."""
+    def __init__(self):
+        self.files = {}
+        self.calls = []
+        self.reject = {}
+
+    def post_res(self, url, json):
+        op = url.split('/')[-1]
+        self.calls.append((op, json))
+        def result(code=200, data=None):
+            response = Mock(status_code=200)
+            response.json.return_value = {'code': code, 'message': 'mock', 'data': data}
+            return response
+        if op in self.reject:
+            return result(self.reject[op])
+        if op == 'rename':
+            old = Path(json['path'])
+            new = old.with_name(json['name'])
+        elif op == 'move':
+            assert not json.get('overwrite')
+            old = Path(json['src_dir']) / json['names'][0]
+            new = Path(json['dst_dir']) / old.name
+        elif op == 'remove':
+            return result(403)
+        elif op == 'list':
+            assert json['refresh']
+            folder = Path(json['path'])
+            rows = {}
+            for f, size in self.files.items():
+                if not f.is_relative_to(folder) or folder == f:
+                    continue
+                name = f.relative_to(folder).parts[0]
+                rows[name] = dict(name=name, is_dir=f.parent != folder, size=size, thumb='',
+                                  modified='2026-01-01T00:00:00Z')
+            return result(data={'content': list(rows.values()), 'total': len(rows)})
+        elif op == 'get':
+            path = Path(json['path'])
+            if path not in self.files:
+                return result(404)
+            return result(data=dict(name=path.name, size=self.files[path], is_dir=False, thumb='',
+                                    modified='2026-01-01T00:00:00Z', raw_url='https://cdn.example.invalid/sub'))
+        else:
+            raise AssertionError(op)
+        if new in self.files:
+            return result(403)
+        if old not in self.files:
+            return result(404)
+        self.files[new] = self.files.pop(old)
+        return result()
+
+
+@contextmanager
+def store():
+    remote = Remote()
+    with patch.object(StorageHelper, 'get_storage_id', return_value='alist'), \
+            patch.object(Alist, 'get_conf', return_value={'url': 'http://list.example.invalid', 'token': 'fake'}), \
+            patch('app.modules.filemanager.storages.alist.RequestUtils', return_value=remote):
+        yield Alist('alist'), remote
+
+
+def test_stock_move_refuses_collision_without_overwrite():
+    with store() as (alist, remote):
+        remote.files = {Path(SRC): 42, Path(MOVIE): 70}
+        assert not alist.move_item(item(SRC), Path(MOVIE).parent, Path(MOVIE).name)
+        assert remote.files[Path(MOVIE)] == 70
+        assert remote.files[Path(SRC).with_name(Path(MOVIE).name)] == 42
+        assert [op for op, _ in remote.calls] == ['rename', 'move']
+        assert 'overwrite' not in remote.calls[-1][1]
+
+
+def test_stock_rename_then_move_failure_preserves_source():
+    with store() as (alist, remote):
+        remote.files[Path(SRC)] = 42
+        remote.reject['move'] = 429
+        assert not alist.move_item(item(SRC), Path(MOVIE).parent, Path(MOVIE).name)
+        assert remote.files == {Path(SRC).with_name(Path(MOVIE).name): 42}
+        assert [op for op, _ in remote.calls] == ['rename', 'move']
+
+
+DUAL = ('Dialogue: 0,0,1,a,b,c,d,e,f,{\\b1}测试字幕\\Nhello world\n' * 4).encode()
+TEXT = ('1\n00:01 --> 00:02\n测试字幕\n\n' * 5).encode()
+
+
+class Trial:
+    now = 5000
+    reject_probe = False
+    not_indexed = False
+    scraped = True
+
+    def __init__(self, root, remote):
+        self.root, self.remote = root, remote
+        self.index = {}
+        self.updates, self.reads, self.images, self.subs = [], [], [], {}
+        self.history = []
+        self.messages = Mock()
+        self.restart()
+
+    def restart(self):
+        self.app = object.__new__(Pilipala)
+        self.app.systemmessage = self.messages
+        self.app.get_data_path = lambda: self.root
+        self.app.jelly = self.jelly
+        self.app.init_plugin({'enabled': True})
+
+    def row(self, sql='SELECT * FROM work'):
+        with closing(self.app.database()) as db:
+            return db.execute(sql).fetchone()
+
+    def advance(self, seconds=61):
+        self.now += seconds
+        self.app.tick()
+
+    def send(self, dst=MOVIE, src=SRC, size=42, success=True, storage='alist'):
+        source, dest = item(src, size), item(dst, size)
+        dest.storage = storage
+        info = TransferInfo(fileitem=source, target_item=dest, transfer_type='move', success=success)
+        self.app.transferred(Event(EventType.TransferComplete, {'fileitem': source, 'transferinfo': info}))
+
+    def local(self, dest=MOVIE):
+        return (plugin.LIBRARY / Path(dest).relative_to('/media')).with_suffix('.strm')
+
+    def sidecar(self, path, data):
+        self.subs[Path(path)] = data
+        self.remote.files[Path(path)] = len(data)
+
+    def scrape_metadata(self, entry, *, recursive, overwrite):
+        assert entry.storage == 'local' and not recursive and not overwrite
+        p = Path(entry.path)
+        assert p.is_relative_to(self.root)
+        self.images.append(p.name)
+        if self.scraped:
+            if p.is_dir():
+                (p / 'tvshow.nfo').write_text('<tvshow/>')
+                (p / 'poster.jpg').write_bytes(b'show')
+            else:
+                p.with_suffix('.nfo').write_text('<movie/>')
+                (p.parent / 'poster.jpg').write_bytes(b'art')
+        return self.scraped, 'fake'
+
+    def jelly(self, path, body=None):
+        if path.startswith('/Items?'):
+            rows = [] if self.not_indexed else list(self.index.values())
+            return {'Items': rows, 'TotalRecordCount': len(rows)}
+        if path == '/Library/Media/Updated':
+            self.updates.extend(body['Updates'])
+            for u in body['Updates']:
+                self.index.setdefault(u['Path'], dict(Path=u['Path'], Id=str(len(self.index)), MediaStreams=[]))
+            return {}
+        assert path.endswith('/PlaybackInfo')
+        self.reads.append(path)
+        if self.reject_probe:
+            raise ConnectionError
+        return {'MediaSources': [{'MediaStreams': [{'Type': 'Video'}]}]}
+
+
+@contextmanager
+def trial():
+    with TemporaryDirectory() as tmp, store() as (_, remote):
+        root = Path(tmp)
+        (root / 'settings.json').write_text(json.dumps({'storage': 'alist', 'incoming': '/incoming',
+            'movies': '/media/Movies', 'series': '/media/Shows', 'jellyfin_key': 'fake'}))
+        with patch.dict(os.environ, STRM_PREFIX=PREFIX), patch.object(plugin, 'CONFIG', root / 'settings.json'), \
+             patch.object(plugin, 'LIBRARY', root / 'library'):
+            t = Trial(root, remote)
+            with patch.object(plugin, 'time', lambda: t.now), patch.object(files, 'ScrapingChain', lambda: t), \
+                 patch.object(plugin, 'list_transfer_history', lambda *a: QueryPage(items=t.history, total=len(t.history))), \
+                 patch.object(files, 'fetch_subtitle', lambda cloud, f: t.subs[Path(f.path)]), \
+                 patch.object(plugin, 'MediaChain') as lookup:
+                lookup.return_value.recognize_media.return_value = None
+                yield t
+
+
+def test_movie_one_preview_duplicate_event_and_empty_cleanup_refused():
+    with trial() as t:
+        assert SnapshotStore.adjust_interval(99) == 5
+        assert SnapshotStore.adjust_interval(100) == 10
+        assert len(t.app.get_service()) == 2
+        t.remote.files[Path(MOVIE)] = 42
+        t.sidecar('/incoming/Original.2026.zh.ass', DUAL)
+        t.send()
+        t.send()
+        assert not t.local().exists()
+        t.restart()
+        t.advance()
+        assert t.local().read_text() == PREFIX + quote(MOVIE.removeprefix('/media/'))
+        assert t.local().with_suffix('.nfo').is_file()
+        assert (t.local().parent / 'poster.jpg').is_file()
+        assert t.local().with_suffix('.bilingual.zh.default.ass').read_bytes() == DUAL
+        assert t.updates == [{'Path': str(t.local()), 'UpdateType': 'Created'}]
+        assert not Alist('alist').delete(item('/incoming'))
+        t.restart()
+        t.send()
+        t.advance()
+        t.advance()
+        t.app.reconcile()
+        assert len(t.images) == len(t.updates) == len(t.reads) == 1
+        assert t.row()['warm'] == 0
+        assert [op for op, _ in t.remote.calls if op != 'list'] == ['remove']
+
+
+def test_show_late_subtitles_and_unchanged_full_sweep():
+    with trial() as t:
+        t.remote.files[Path(SHOW)] = 42
+        t.send(SHOW, '/incoming/pack/Original.S01E02.mkv')
+        t.advance()
+        video = t.local(SHOW)
+        assert video.is_file()
+        assert (video.parent.parent / 'tvshow.nfo').is_file()
+        assert (video.parent.parent / 'poster.jpg').is_file()
+        assert not list(video.parent.glob('*.ass'))
+        assert [r['path'] for op, r in t.remote.calls if op == 'list'] == [
+            '/incoming/pack', '/media/Shows', '/media/Shows/Test Series (2026)', str(Path(SHOW).parent)]
+        t.sidecar('/incoming/later/Original.S01E02.eng.ass', DUAL)
+        t.sidecar('/incoming/later/Original.S01E02.forced.ass', DUAL + b'\n')
+        t.sidecar('/incoming/later/Original.S01E02.zh.srt', TEXT)
+        t.sidecar('/incoming/later/Original.S01E03.zh.srt', TEXT + b'\n')
+        t.app.reconcile()
+        assert video.with_suffix('.bilingual.zh.default.ass').read_bytes() == DUAL
+        assert video.with_suffix('.bilingual.zh.forced.ass').is_file()
+        assert video.with_suffix('.zh.srt').read_bytes() == TEXT
+        t.app.reconcile()
+        assert [u['UpdateType'] for u in t.updates] == ['Created', 'Modified']
+        assert len(t.reads) == 1
+        assert not any(op != 'list' for op, _ in t.remote.calls)
+
+
+def test_delay_and_fabricated_target_only_actual_name_may_publish():
+    with trial() as t:
+        t.remote.files[Path(MOVIE).with_name('other.mp4')] = 42
+        t.send()
+        t.advance()
+        assert not t.local().exists()
+        assert 'other.mp4' in str(t.messages.put.call_args)
+        assert not t.updates
+        t.remote.files[Path(MOVIE)] = 19
+        t.restart()
+        t.advance(301)
+        assert not t.local().exists()
+        t.remote.files[Path(MOVIE)] = 42
+        t.advance(1801)
+        assert t.local().is_file() and len(t.updates) == 1
+
+
+def test_failed_identification_foreign_storage_and_untrusted_name():
+    with trial() as t:
+        t.send(success=False)
+        t.send(storage='other')
+        t.send('/media/Movies/../../evil.mp4')
+        t.send('/media/Movies/Title?#.mp4')
+        t.send(src='/other/name.mp4')
+        t.send('/media/Movies/old.strm')
+        t.advance()
+        assert not t.row() and not t.remote.calls
+        t.remote.files[Path(MOVIE)] = 42
+        t.scraped = False
+        t.send()
+        t.advance()
+        assert t.row()['misses'] == 1 and not t.updates
+        t.scraped = True
+        t.advance(301)
+        assert len(t.updates) == 1
+
+
+def test_restart_in_middle_and_newer_event_not_lost():
+    class Kill(BaseException):
+        pass
+
+    with trial() as t:
+        t.remote.files[Path(MOVIE)] = 42
+        t.send()
+        with patch.object(plugin, 'metadata', side_effect=Kill):
+            try:
+                t.advance()
+            except Kill:
+                pass
+            else:
+                assert False
+        assert t.local().exists() and not t.updates
+        t.restart()
+        def resend(path, body):
+            t.send()
+            return t.jelly(path, body)
+        t.app.jelly = resend
+        t.advance()
+        assert t.row()['due'] is not None
+        t.restart()
+        t.advance()
+        assert t.row()['due'] is None and len(t.updates) == 1
+
+
+def test_empty_library_import_does_not_probe_back_catalog_but_lost_event_recovers():
+    with trial() as t:
+        t.remote.files[Path(MOVIE)] = 42
+        t.app.reconcile()
+        t.advance()
+        assert not t.reads and t.local().exists()
+        t.restart()
+        t.remote.files[Path(SHOW)] = 42
+        t.app.reconcile()
+        t.advance()
+        assert len(t.reads) == 1
+        t.app.reconcile()
+        assert len(t.reads) == 1
+
+
+def test_not_indexed_failure_and_retry_only_during_next_reconciliation():
+    with trial() as t:
+        t.remote.files[Path(MOVIE)] = 42
+        t.not_indexed = True
+        t.send()
+        t.advance()
+        t.advance()
+        t.not_indexed = False
+        t.advance()
+        assert not t.reads
+        t.reject_probe = True
+        t.app.reconcile()
+        assert len(t.reads) == 1
+        t.restart()
+        t.reject_probe = False
+        t.advance(1801)
+        t.advance()
+        assert len(t.reads) == 1
+        t.app.reconcile()
+        t.restart()
+        t.advance()
+        assert len(t.reads) == 2 and t.row()['warm'] == 0
+        assert len(t.updates) == 1
+
+
+def test_lost_success_response_does_not_repeat_completed_probe():
+    with trial() as t:
+        t.remote.files[Path(MOVIE)] = 42
+        t.send()
+        t.advance()
+        t.reject_probe = True
+        t.advance()
+        t.restart()
+        t.index[str(t.local())]['MediaStreams'] = [{'Type': 'Video'}]
+        t.advance(1801)
+        t.app.reconcile()
+        assert len(t.reads) == 1 and t.row()['warm'] == 0
+
+
+def test_429_and_refusal_stop_batch_survive_restart_and_preserve_pending():
+    for code in (429, 403):
+        with trial() as t:
+            t.remote.files[Path(MOVIE)] = 42
+            t.remote.reject['list'] = code
+            t.send()
+            t.send()
+            t.advance()
+            assert len(t.remote.calls) == 1 and not t.updates
+            t.restart()
+            t.app.reconcile()
+            t.advance(1798)
+            assert len(t.remote.calls) == 1 and not t.local().exists()
+            t.remote.reject.clear()
+            t.advance(3)
+            assert t.local().is_file() and len(t.updates) == 1
+
+
+def test_ambiguous_history_and_late_different_content():
+    with trial() as t:
+        t.remote.files[Path(MOVIE)] = 42
+        track = '/incoming/Original.2026.srt'
+        t.sidecar(track, TEXT)
+        t.history.append(TransferHistorySnapshot(id=1, status=True, src=SRC, dest=MOVIE.replace('2026', '2025'),
+                                               src_storage='alist', dest_storage='alist'))
+        t.send()
+        t.advance()
+        assert t.local().exists() and not list(t.local().parent.glob('*.srt'))
+        t.history.clear()
+        t.app.reconcile()
+        t.sidecar(track, TEXT + b'\r\n')
+        t.app.reconcile()
+        t.app.reconcile()
+        assert {f.read_bytes() for f in t.local().parent.glob('*.srt')} == {TEXT, TEXT + b'\r\n'}
+        assert len(t.updates) == 3
+
+
+def test_cannot_replace_existing_files_or_escape_through_links():
+    with trial() as t:
+        t.remote.files[Path(MOVIE)] = 42
+        t.local().parent.mkdir(parents=True)
+        t.local().write_text('curated')
+        t.send()
+        t.advance()
+        assert not t.updates and t.local().read_text() == 'curated'
+        (plugin.LIBRARY / 'Shows').symlink_to(t.root, target_is_directory=True)
+        t.remote.files[Path(SHOW)] = 42
+        t.send(SHOW)
+        t.advance()
+        assert not t.updates and not t.local(SHOW).exists()
+
+
+def test_subtitle_profile_uses_content_not_label():
+    assert files.profile(Path('C.zh-en.ass'), b'Style: English Name\n' * 30) == ('und', False, False, False)
+    assert files.profile(Path('C.en.srt'), TEXT.decode().encode('gb18030')) == ('zh', False, False, False)
+    assert files.profile(Path('C.bilingual.zh.srt'), ('漢字です\n' * 8).encode()) == ('ja', False, False, False)
+    assert files.profile(Path('C.en.ass'), DUAL.decode().encode('utf-16')) == ('zh', True, False, False)
+    assert files.profile(Path('C.foreign.sdh.ass'), DUAL) == ('zh', True, True, True)
+
+
+def test_actual_openlist_subtitle_get_has_no_credentials_or_redirects():
+    with store() as (cloud, remote), patch.object(files, 'HTTPSConnection') as conn, \
+            patch.dict(os.environ, CDN_FROM='old.example.invalid', CDN_TO='cdn.example.invalid'):
+        sub = item('/incoming/example.ass', size=len(DUAL))
+        remote.files[Path(sub.path)] = sub.size
+        stream = conn.return_value.getresponse.return_value.__enter__.return_value
+        stream.status, stream.read.return_value = 200, DUAL
+        assert files.fetch_subtitle(cloud, sub) == DUAL
+        conn.return_value.request.assert_called_once_with('GET', '/sub')
+        stream.status = 302
+        try:
+            files.fetch_subtitle(cloud, sub)
+        except ConnectionError:
+            pass
+        else:
+            assert False
+        assert [op for op, _ in remote.calls] == ['get', 'get']
+
+
+def test_stock_filter_and_denied_empty_cleanup_cannot_change_settlement():
+    from app.chain.transfer.history import TransferHistoryOwner
+    from app.chain.transfer.request import _TransferCandidatePlanner
+    from app.chain.transfer.settlement import TransferSettlementOwner
+    from app.chain.transfer.filter import FileFilterMixin
+    planner = SimpleNamespace(_continue_callback=None, _has_episode_format_template=False,
+                              _chain=TransferHistoryOwner, _transfer_exclude_words=[r'\.(srt|ass|ssa|vtt|sub|idx|sup|mks)$'])
+    for suffix in ['.srt', '.ASS', '.ssa', '.sup', '.VTT']:
+        assert not _TransferCandidatePlanner._is_allowed_transfer_item(planner, item(SRC + suffix), False)
+    assert _TransferCandidatePlanner._is_allowed_transfer_item(planner, item(SRC), False)
+    task = SimpleNamespace(download_hash=None, fileitem=item(SRC), mediainfo=None, meta=SimpleNamespace(begin_season=None))
+    app = Mock()
+    app.jobview.success_tasks.return_value = [task]
+    app._should_delete_empty_source_directories = FileFilterMixin._should_delete_empty_source_directories
+    with patch('app.chain.transfer.settlement.get_configured_system_config') as config, \
+            patch('app.chain.transfer.settlement.StorageChain') as storage:
+        config.return_value.get.return_value = False
+        storage.return_value.delete_media_file.side_effect = PermissionError('synthetic refusal')
+        TransferSettlementOwner._cleanup_successful_transfer(app, task, Mock(), Mock())
+        storage.return_value.delete_media_file.assert_called_once_with(task.fileitem, delete_self=False)
+        app._record_downloader_cleanup_failure.assert_not_called()
+
+
+def test_stock_scraper_handles_local_strm_without_recursing_or_writing_to_storage():
+    from app.chain.scraping import ScrapingChain
+    from app.sdk.media import MediaInfo
+    from app.schemas.types import MediaType, MediaSource
+    host = object.__new__(ScrapingChain)
+    host._scrape_images_generic = Mock()
+    host._scrape_nfo_generic = Mock()
+    host.storagechain = Mock()
+    runtime = SimpleNamespace(video_extensions=plugin.settings.RMT_MEDIAEXT, audio_extensions=[])
+    with patch.object(ScrapingChain, 'runtime_config', runtime), \
+            patch.object(StorageHelper, 'get_storagies', return_value=[]), \
+            patch('app.chain.scraping.MediaChain') as lookup:
+        for source, kind in ((MOVIE, MediaType.MOVIE), (SHOW, MediaType.TV)):
+            entry = item(str(Path(source).with_suffix('.strm')))
+            entry.storage = 'local'
+            media = MediaInfo(title='Synthetic', type=kind, media_source=MediaSource.TMDB, media_id='99')
+            lookup.return_value.recognize_by_meta.return_value = media
+            lookup.return_value.recognize_media.return_value = media
+            assert host.scrape_metadata(entry, overwrite=False, recursive=False)[0]
+            assert host._scrape_nfo_generic.call_args.kwargs['current_fileitem'].storage == 'local'
+            assert not host._scrape_images_generic.call_args.kwargs['overwrite']
+        assert host._scrape_images_generic.call_count == host._scrape_nfo_generic.call_count == 2
+        host.storagechain.list_files.assert_not_called()
+
+
+def test_typed_event_payload_and_verified_remote_size():
+    from app.sdk.events import TransferResultContractData
+    with trial() as t:
+        t.remote.files[Path(MOVIE)] = 42
+        data = TransferResultContractData(fileitem=item(SRC), transferinfo=TransferInfo(target_item=item(MOVIE)))
+        t.app.transferred(Event(EventType.TransferComplete, data))
+        t.advance()
+        assert t.local().exists()
+        t.app.stop_service()
+        t.send(SHOW)
+        assert t.row('SELECT count(*) FROM work')[0] == 1
+
+
+def test_different_default_track_and_existing_art_are_not_overwritten():
+    with trial() as t:
+        t.remote.files[Path(MOVIE)] = 42
+        t.local().parent.mkdir(parents=True)
+        poster = t.local().parent / 'poster.jpg'
+        poster.write_bytes(b'custom')
+        t.sidecar('/incoming/Original.2026.ass', DUAL)
+        t.sidecar('/incoming/Original.2026.eng.srt', ('合成试验\nTest lines\n' * 6).encode())
+        t.send()
+        t.advance()
+        t.sidecar('/incoming/Original.2026.ass', DUAL + b'\n')
+        t.app.reconcile()
+        assert len(list(t.local().parent.glob('*.default.*'))) == 1
+        assert len(list(t.local().parent.glob('*.ass'))) == 2
+        assert t.local().with_suffix('.bilingual.zh.default.ass').read_bytes() == DUAL
+        assert poster.read_bytes() == b'custom'
+
+
+def test_package_is_visible_to_stock_local_repository():
+    from app.adapters.external.plugin.client import PluginMarketTransport
+    candidate = PluginMarketTransport().get_local_plugin_candidates()['Pilipala']
+    assert candidate['name'] == Pilipala.plugin_name
+    assert candidate['version'] == Pilipala.plugin_version
+    assert candidate['path'] == Path('/snapshot/plugin/plugins.v3/pilipala')
+
+
+def test_local_jellyfin_auth_and_response_codes():
+    with trial() as t, patch.object(plugin, 'HTTPConnection') as http:
+        conn = http.return_value
+        response = conn.getresponse.return_value.__enter__.return_value
+        response.status, response.read.return_value = 204, b''
+        body = {'Updates': [{'Path': '/library/example.strm', 'UpdateType': 'Created'}]}
+        assert Pilipala.jelly(t.app, '/Library/Media/Updated', body) == {}
+        http.assert_called_once_with('127.0.0.1', 8097, timeout=75)
+        assert conn.request.call_args.args[:3] == ('POST', '/Library/Media/Updated', json.dumps(body))
+        assert conn.request.call_args.args[3]['Authorization'] == 'MediaBrowser Token="fake"'
+        response.status = 429
+        try:
+            Pilipala.jelly(t.app, '/Items/example/PlaybackInfo')
+        except ConnectionError:
+            pass
+        else:
+            assert False
+
+
+def test_typed_history_must_match_one_release_not_one_directory():
+    with trial() as t:
+        t.remote.files[Path(SHOW)] = 42
+        t.history.append(TransferHistorySnapshot(
+            id=1, src='/incoming/Alpha.House.S01E02.1080p.mkv', dest=SHOW, src_storage='alist',
+            dest_storage='alist', status=True, media_source='themoviedb', media_id='91'))
+        t.sidecar('/incoming/Alpha House S01E02.zh.srt', TEXT)
+        t.app.reconcile()
+        assert t.local(SHOW).with_suffix('.zh.srt').read_bytes() == TEXT
+        assert not t.reads
+
+
+def test_locked_sweep_and_restart_after_partial_publication():
+    class Kill(BaseException):
+        pass
+
+    with trial() as t:
+        t.remote.files[Path(MOVIE)] = 42
+        with patch.object(plugin, 'metadata', side_effect=Kill):
+            try:
+                t.app.reconcile()
+            except Kill:
+                pass
+            else:
+                assert False
+        assert t.row('SELECT scan FROM control')[0]
+        t.restart()
+        with (t.root / 'run.lock').open('a') as held:
+            plugin.fcntl.flock(held, plugin.fcntl.LOCK_EX)
+            t.advance()
+            assert not t.updates
+        t.advance()
+        assert not t.row('SELECT scan FROM control')[0]
+        assert len(t.updates) == 1 and not t.reads
+
+
+def test_late_subtitle_for_existing_import_needs_a_unique_release():
+    with trial() as t:
+        t.remote.files[Path(MOVIE)] = 42
+        t.app.reconcile()
+        t.restart()
+        t.sidecar('/incoming/合成 (2026).srt', TEXT)
+        t.app.reconcile()
+        assert t.local().with_suffix('.zh.srt').read_bytes() == TEXT
+        other = MOVIE.replace('Test (2026)', 'Edition B (2026)')
+        t.remote.files[Path(other)] = 51
+        t.sidecar('/incoming/合成 (2026).ass', DUAL)
+        t.app.reconcile()
+        assert not list(plugin.LIBRARY.rglob('*.ass'))
