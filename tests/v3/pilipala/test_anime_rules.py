@@ -45,7 +45,7 @@ def test_anime_protect():
     assert run("云灯环线 S00E07 OVA.mkv").season == 0
     assert run("云灯环线 S03E06 总集篇.mkv").episodes == (6,)
     assert run("云灯环线 S02E01 - Trailer.mkv").label == "trailers"
-    assert run("云灯环线 S02E01 - CM 15s.mkv").action == "ignore"
+    assert run("云灯环线 S02E01 - CM 15s.mkv").action == "hold"
 
 
 def test_anime_versions():
@@ -134,6 +134,11 @@ def release_group(item, path):
             return ids(1) + ids(2) + ids(3) + ids(4)
         if re.search(r"Final Season|最终季|完结季", path):
             return ids(4)
+        # The selected first-season edition is supplied only for these known release formats.
+        if not re.search(r"(?i)S\d|Season|第.+[季期]|1x|OVA(?!\])|OAD|(?<![a-z])SP|特别|完结|总集|Recap|Part", path):
+            return ids(1)
+    if item["title"] in ("云堤录", "赤穹志") and not re.search(r"第二季|Season 02", path):
+        return ids(1)
     if item["title"] == "苍灯记":
         return ids(1, 25) if "III" in path else ids(1, 13, 24)
     if "新篇" in path:
@@ -201,6 +206,8 @@ def correct(row, result):
         return result.action == "movie" and result.root == "movie"
     if route == "extra":
         return result.action == "extra" and f"/{result.label}/" in result.dest
+    if route == "ignore" and re.search(r"S\d+E\d+", row["path"]) and row["path"].endswith((".mkv", ".mp4")):
+        return result.action == "hold" and not result.dest  # Episode plus ad/sample needs review.
     return result.action == ("hold" if route == "review" else "ignore") and not result.dest
 
 
@@ -216,16 +223,17 @@ def test_anime_corpus():
             result = actual[row["id"]]
             assert result.path == row["path"]
             if not correct(row, result):
-                if verified or result.action != "hold" or row["family"] in {"字幕组", "普通剧"}:
+                if verified or result.action != "hold" or row["family"] == "普通剧":
                     mistakes.append((row["id"], result))
         assert not mistakes, mistakes
         if verified:
             assert Counter(r.action for r in actual.values()) == {
-                "episode": 179, "movie": 12, "extra": 12, "hold": 23, "ignore": 22}
+                "episode": 179, "movie": 12, "extra": 12, "hold": 25, "ignore": 20}
         else:
             for n in (56, 70, 117, 124, 133, 136, 137, 170, 171, 175):
                 assert actual[f"B{n:03d}"].action == "hold"
-            assert sum(r.action == "episode" for r in actual.values()) >= 100
+            assert sum(r.action == "episode" for r in actual.values()) >= 75
+            assert all(actual[r["id"]].action == "hold" for r in rows if r["family"] == "字幕组")
     assert CATALOG == before
 
 
@@ -371,3 +379,125 @@ def test_release_boundaries():
             assert (v.season, v.episodes) == (2, (1,))
         else:
             assert v.action == "hold"
+
+
+def blind_cases():
+    # Additional catalogs have no MP guess. The reference is independent of the candidate data.
+    post = tv(777001, "星河邮局", 2021, [3, 24, 12], ["Hoshikawa Post Office", "星川郵便局"])
+    post["season_years"] = {"1": 2021, "2": 2023}
+    remake = tv(777009, post["title"], 2005, [0, 26], post["aliases"])
+    film = movie(555002, "星河邮局 剧场版 最后的信", 2024)
+    live = tv(777003, "夜间账本", 2009, [0, 10], genre=18)
+    menu = tv(888001, "Sample Menu!", 2026, [2, 12], ["样片菜单", "サンプルメニュー"])
+    radio = tv(888002, "放学后电台", 2026, [2, 13], ["Houkago Radio"])
+    # Blind set 1. Several catalogs, with an explicit season or none at all.
+    for path, group, expect in (
+        ("[A组] 星河邮局 第二季 - 05 [1080p].mkv", [post], "2:5"),
+        ("[A组] 星河邮局 S02E05v2 [WebRip 1080p].mkv", [post], "2:5"),
+        ("[Lilith-Raws] Hoshikawa Post Office - 07 [Baha][WEB-DL][1080p][AVC AAC][CHT][MP4].mp4", [post], "hold"),
+        ("[A组] 星河邮局 - 29 [1080p].mkv", [post], "hold"),
+        ("[A组] 星河邮局 第二季 - 29 [1080p].mkv", [post], "hold"),
+        ("[A组] 星河邮局 OVA 01 [BD 1080p].mkv", [post], "hold"),
+        ("星河邮局 S00E02 OVA.mkv", [post], "0:2"),
+        ("星河邮局 第12.5话 总集篇.mkv", [post], "hold"),
+        ("[A组] 星河邮局 NCOP01 [BD].mkv", [post], "featurettes"),
+        ("[A组] 星河邮局 [CM Collection 01].mkv", [post], "ignore"),
+        ("星河邮局 第3話 PVを撮る [1080p].mkv", [post], "hold"),
+        ("[A组] 星河邮局 S01E13 [720p].mkv", [post, remake], "hold"),
+        ("[A组] 星河邮局 (2005) S01E13 [720p].mkv", [post, remake], "1:13"),
+        ("星河邮局 剧场版 最后的信 (2024) 1080p.mkv", [post, film], "movie"),
+        ("夜间账本 S01E04 1080p.mkv", [live], "1:4"),
+        ("星河邮局 S02E13.mkv", [post], "hold"),
+        ("星河邮局/Season 2/03.mkv", [post], "2:3"),
+        ("[A组] 星河邮局 第二季 [Fin] [12][END][1080p].mkv", [post], "2:12"),
+        ("星河邮局 2021 1080p 10bit 5.1 08.mkv", [post], "hold"),
+        ("../逃逸/星河邮局 S01E01.mkv", [post], "hold"),
+    ):
+        yield "blind1", path, group, expect
+    # Blind set 2. An episode title can contain a word that also names a bonus directory.
+    for path, item, expect in (
+        ("[SubGroup] Houkago Radio - 07 (1080p) [ABCD1234].mkv", radio, "1:7"),
+        ("[喵萌奶茶] 放学后电台 [07][1080p][简日双语].mp4", radio, "1:7"),
+        ("放学后电台 第5話 CM騒動.mkv", radio, "1:5"),
+        ("放学后电台 第08集 访谈节目开始了.mkv", radio, "1:8"),
+        ("放学后电台 S01E09 The Interview.mkv", radio, "1:9"),
+        ("放学后电台 S01E10 The Trailer Park.mkv", radio, "1:10"),
+        ("放学后电台 S01E11 Menu.mkv", radio, "1:11"),
+        ("放学后电台 第2話 予告状.mkv", radio, "1:2"),
+        ("放学后电台 第6話 特典はいりません.mkv", radio, "1:6"),
+        ("放学后电台 S01E04 OPを作ろう.mkv", radio, "1:4"),
+        ("放学后电台 S01E04 番外地.mkv", radio, "1:4"),
+        ("放学后电台 S01E04 Part 2.mkv", radio, "hold"),
+        ("放学后电台 S01E12 [NCOP].mkv", radio, "featurettes"),
+        ("放学后电台 PV2.mp4", radio, "trailers"),
+        ("放学后电台 予告.mp4", radio, "trailers"),
+        ("Sample Menu! - 03 [1080p].mkv", menu, "1:3"),
+        ("Sample Menu! S01E03.mkv", menu, "1:3"),
+        ("放学后电台 [13END][1080p].mkv", radio, "1:13"),
+        ("放学后电台 [01-13 Fin]/[03].mkv", radio, "1:3"),
+        ("放学后电台 - 7.5.mkv", radio, "hold"),
+        ("放学后电台 - 00.mkv", radio, "hold"),
+        ("放学后电台 [2026][04][1080p].mkv", radio, "1:4"),
+        ("放学后电台 1080p 04.mkv", radio, "1:4"),
+        ("放学后电台 S01E03-E04.mkv", radio, "1:3-4"),
+        ("放学后电台 03&04.mkv", radio, "hold"),
+    ):
+        yield "blind2", path, [item], expect
+    # Paired variants. Exactly the same release number, with one or two regular seasons.
+    for suffix, e in (("[12 Fin]", 12), ("[12v2]", 12), ("[13end]", 13), ("第十话", 10),
+                      ("[01-13 Fin]/[03]", 3), ("[06][Baha][1080p]", 6), ("[８][720P]", 8),
+                      (" - 07 [AABB0011]", 7), ("EP09", 9), ("- 03v2 [WEB]", 3),
+                      ("[11 END][简繁]", 11), ("[HD][01]", 1)):
+        for candidate in (radio, post):
+            path = f'[朝阳组] {candidate["title"]} {suffix}.mkv'
+            yield "numbers", path, [candidate], f"1:{e}" if candidate is radio else "hold"
+    for title in ("Sample of Love", "The Bonus Room", "CMのあと", "The Second Interview",
+                  "明天的预告片", "无字幕片头之谜", "NCOPを歌う", "この番外地", "菜单之争",
+                  "The Movie Trailer", "PV拍摄计划", "Behind the Scenes of Life"):
+        yield "titles", f"放学后电台 S01E05 {title}.mkv", [radio], "1:5"
+    for tag, expect in (("[PV]", "trailers"), ("NCOP2", "featurettes"), ("[NCED]", "featurettes"),
+                        ("- Trailer", "trailers"), ("[Sample]", "hold"), ("CM03", "hold"),
+                        ("[MENU]", "hold"), ("[Interview]", "interviews"), ("[TVCM]", "hold"),
+                        ("- 幕后制作", "behind the scenes"), ("[CMv2]", "hold"), ("[花絮]", "extras")):
+        yield "markers", f"放学后电台 S01E05 {tag}.mkv", [radio], expect
+
+
+def outcome(v):
+    if v.action == "episode":
+        return str(v.season) + ":" + "-".join(map(str, v.episodes))
+    return v.label if v.action == "extra" else v.action
+
+
+def test_anime_blind():
+    cases = list(blind_cases())
+    assert len(cases) == 93
+    for group, path, candidates, expected in cases:
+        result = run(path, candidates)
+        assert outcome(result) == expected, (group, path, expected, result)
+        if result.dest:
+            item = candidates[-1]
+            assert result.media_id == item["media_id"]
+            root = "movie" if item["kind"] == "movie" else "anime" if 16 in item["genre_ids"] else "series"
+            assert result.root == root
+    post = cases[0][2][0]
+    files = [file("星河邮局 S01E01 " + suffix) for suffix in
+             ("[BD 1080p].mkv", "[WEB-DL 1080p].mkv", "[WEB-DL 1080p].mp4")]
+    rows = judge(files, {f.path: {"candidates": [post]} for f in files}, [])
+    assert [v.action for v in rows] == ["episode", "hold", "hold"]
+
+
+def test_complete_intervals():
+    # A suffix invalidating the right endpoint must not expose only the left one.
+    for sep in ("-", "~", "～", "—", "至", "到", "–", "〜", " - "):
+        for suffix in ("全", "全集", "完", "END", "fin", "合辑", "集", "卷", "话", "部", "版", "任选"):
+            for left in ("1", "01"):
+                path = f"云灯环线/Season 01/{left}{sep}12{suffix}.mkv"
+                v = run(path, mp=dict(A, season=1, episodes=[1]))
+                assert v.action == "hold" and not v.dest, v
+    for name in ("S01E01-12全集", "S01E01～12全", "S01E01-E12END", "S01E01 ~ E12全",
+                 "01-02全", "S01E01至02", "01〜02全", "S01E01-E02a", "S01E01-E02-E03", "S01E01 . . 12全集"):
+        assert run(f"云灯环线/Season 01/{name}.mkv").action == "hold", name
+    for name, expected in (("01-02", (1, 2)), ("S01E01-E02", (1, 2)), ("S01E01v2", (1,)),
+                           ("01-1080p", (1,)), ("S01E01-2160p", (1,)), ("S01E01 1920x1080", (1,))):
+        got = run(f"云灯环线/Season 01/{name}.mkv")
+        assert got.episodes == expected, got
