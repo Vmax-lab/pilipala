@@ -11,6 +11,8 @@ services:
 
   jellyfin:
     image: jellyfin/jellyfin:${JELLYFIN_VERSION:?}
+    mem_limit: ${JELLYFIN_MEM_LIMIT:-2g}
+    pids_limit: ${JELLYFIN_PIDS_LIMIT:-512}
     network_mode: host
     restart: unless-stopped
     user: "${MEDIA_UID:?}:${MEDIA_GID:?}"
@@ -44,6 +46,8 @@ services:
 
   moviepilot:
     image: jxxghp/moviepilot-v3:${MOVIEPILOT_VERSION:?}
+    mem_limit: ${MOVIEPILOT_MEM_LIMIT:-2g}
+    pids_limit: ${MOVIEPILOT_PIDS_LIMIT:-512}
     network_mode: host
     restart: unless-stopped
     environment:

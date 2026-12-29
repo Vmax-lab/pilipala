@@ -19,6 +19,8 @@ flowchart LR
 
 按[部署手册](deploy/README.md)准备私有配置、持久目录和访问限制。用[官方镜像清单](deploy/compose.yaml)启动 OpenList、Jellyfin、nginx、MoviePilot v3。身份同步和 LDAP 由外部维护。只需要临时单独试网关时，再用下一节的方法，勿同时启动两套。
 
+Jellyfin 和 MoviePilot 各自默认限用 2 GiB 内存，进程和线程合计最多 512 个，可在 [`media.env`](deploy/media.env.example) 中分别调整这两项上限。
+
 - 每周用 `sh deploy/media-upgrade.sh check` 看版本，只提醒。
 - 在维护窗口按[单组件步骤](deploy/README.md#每周提醒和按需升级)运行 `sh deploy/media-upgrade.sh <组件> <版本>`。先冷备，升级后验收合成样本。OpenList 和 MoviePilot 还会在独占的测试目录内实际改名、移动并归位。
 - 验收不通过时自动启动旧版并恢复旧数据。若 `upgrade.pending` 仍在，维持停写，按[撤回步骤](deploy/README.md#失败与撤回)核对备份及样本，勿重跑命令。
