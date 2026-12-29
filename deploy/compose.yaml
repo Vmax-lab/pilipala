@@ -24,6 +24,7 @@ services:
       HEALTHCHECK_URL: http://127.0.0.1:8097/health
       JELLYFIN_FFmpeg__probesize: 50M
       JELLYFIN_FFmpeg__analyzeduration: 10M
+      TZ: ${TZ:-Asia/Shanghai}
     volumes:
       - ${MEDIA_ROOT:?}/jellyfin:/config
       - ${MEDIA_ROOT:?}/cache:/cache
@@ -66,6 +67,8 @@ services:
       AUTO_UPDATE_RESOURCE: "false"
       PLUGIN_AUTO_RELOAD: "false"
       PLUGIN_LOCAL_REPO_PATHS: /opt/pilipala
+      TZ: ${TZ:-Asia/Shanghai}
+      PROXY_HOST: ${PROXY_HOST:-}
       STRM_PREFIX: ${STRM_PREFIX:?}
       CDN_FROM: ${CDN_FROM:?}
       CDN_TO: ${CDN_TO:?}
