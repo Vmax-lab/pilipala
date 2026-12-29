@@ -6,11 +6,13 @@ from statistics import median
 from threading import Thread
 import time
 import unittest
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
 LIBRARY = 'http://127.0.0.1:9003/d/lab/media/'
 ITEM = 'a' * 32
 PLAY = '/Videos/' + ITEM + '/stream.mkv'
+SUB = '/Videos/' + ITEM + '/' + ITEM + '/Subtitles/'
+SAMPLE = "合成 测试 (2)/A&B + It's a Test (合成).mp4"
 INFO = '/Items/' + ITEM + '/PlaybackInfo'
 TOKEN = 'PRIVATE_user'
 KEY = 'MediaBrowser Token="' + TOKEN + '"'
@@ -38,6 +40,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         self.server.posted = self.rfile.read(int(self.headers.get('Content-Length', 0)))
         self.do_GET()
+
+    do_DELETE = do_POST
 
     def do_GET(self):
         CALLS.append((self.server.server_port, self.path, dict(self.headers)))
@@ -89,7 +93,7 @@ class Gateway(unittest.TestCase):
         self.jf.policy = {'EnableMediaPlayback': True, 'IsDisabled': False}
         self.jf.legacy = False
         self.jf.posted = None
-        self.source = {'Id': ITEM, 'Path': LIBRARY + 'tv%20test/%E4%BE%8B.mp4'}
+        self.source = {'Id': ITEM, 'Path': LIBRARY + SAMPLE}
         self.jf.item = {'Id': ITEM, 'MediaSources': [self.source]}
         self.ol.delay, self.ol.status = False, 302
         self.ol.target = 'https://origin.example.invalid/a?Expires=4102444800&Signature=' + SIGN
@@ -163,7 +167,7 @@ class Gateway(unittest.TestCase):
         self.jf.item['MediaSources'].pop()
         self.ol.target = self.ol.target.replace('origin.', 'video.')
         self.assertEqual(fetch('/Audio/' + ITEM + '/stream')[0], 302)
-        self.assertEqual(CALLS[-1][1], '/d/lab/media/tv%20test/%E4%BE%8B.mp4')
+        self.assertEqual(CALLS[-1][1], '/d/lab/media/' + quote(SAMPLE))
 
     def test_seek_always_rechecks(self):
         elapsed = []
@@ -172,7 +176,7 @@ class Gateway(unittest.TestCase):
             self.assertEqual(fetch(Range=f'bytes={offset}-')[0], 302)
             elapsed.append(1000 * (time.monotonic() - start))
         self.assertEqual([url for _, url, _ in CALLS], [
-            '/Users/Me', '/Items/' + ITEM, '/d/lab/media/tv%20test/%E4%BE%8B.mp4'] * 20)
+            '/Users/Me', '/Items/' + ITEM, '/d/lab/media/' + quote(SAMPLE)] * 20)
         print(f'Loopback redirect, n=20, median={median(elapsed):.2f} ms, peak={max(elapsed):.2f} ms')
 
     def test_openlist_timeout(self):
@@ -206,6 +210,58 @@ class Gateway(unittest.TestCase):
             self.assertEqual(CALLS[-1][:2], (5244, url))
             self.assertEqual(CALLS[-1][2]['Range'], 'bytes=0-99')
             self.assertNotIn('PRIVATE_', str(CALLS[-1]))
+
+    def test_encode_path_segments_exactly_once(self):
+        for path in (SAMPLE, quote(SAMPLE), SAMPLE.replace(' ', '%20')):
+            self.source['Path'] = LIBRARY + path
+            self.assertEqual(fetch()[0], 302)
+            self.assertEqual(CALLS[-1][:2], (5244, '/d/lab/media/' + quote(SAMPLE)))
+        count = len(CALLS)
+        for bad in ('\r\n', '\t', '\x7f', '\x00', '\\', '?', '#', '%3F', '%23', '%252e%252e',
+                    '%255c', '%00', '%0A', '%5C', '%252f', '%2f', '%253F', '%2E.', '.'):
+            self.source['Path'] = LIBRARY + 'test/' + bad + '/file'
+            self.denied(502)
+        self.assertFalse(any(c[0] == 5244 for c in CALLS[count:]))
+
+    def test_universal_and_attachments_never_reach_server(self):
+        for path in ('/Audio/' + ITEM + '/universal', '/audio/' + ITEM + '/UNIVERSAL/?static=true',
+                     '/Videos/' + ITEM + '/b/Attachments/2', '/VIDEOS/' + ITEM + '/a/attachments/7/'):
+            for method in ('GET', 'HEAD'):
+                for auth in (KEY, None):
+                    self.denied(403, path, method=method, auth=auth)
+        self.assertFalse(CALLS)
+
+    def test_video_audio_streams_and_segment_families(self):
+        for kind, suffixes in [('Audio', ['hls/5/stream.mp3', 'hls/1/stream.aac']),
+                               ('Videos', ['live.m3u8', 'hls/x/stream.m3u8', 'hls/x/1.ts'])]:
+            for tail in suffixes + ['stream', 'stream.mp4', 'master.m3u8', 'main.m3u8', 'hls1/v/1.ts']:
+                address = f'/{kind}/{ITEM}/{tail}'
+                self.denied(401, address, auth=None)
+                self.assertEqual(fetch(address)[0], 302)
+                self.assertEqual([c[1] for c in CALLS[-3:-1]], ['/Users/Me', '/Items/' + ITEM])
+
+    def test_external_subtitle_only_including_ticks_and_playlist(self):
+        self.source['MediaStreams'] = [{'Index': 0, 'Type': 'Video', 'IsExternal': True},
+                                       {'Index': 1, 'Type': 'Subtitle', 'IsExternal': False},
+                                       {'Index': 2, 'Type': 'Subtitle', 'IsExternal': True},
+                                       {'Index': 3, 'Type': 'Subtitle'}]
+        self.jf.item['MediaSources'].append(dict(self.source, Id='alt', MediaStreams=[]))
+        for tail in ['Stream.ass', '1234/stream.srt', 'subtitles.m3u8?segmentLength=8']:
+            external = SUB + '2/' + tail
+            self.denied(401, external, auth=None)
+            self.jf.detail = 404
+            self.denied(404, external)
+            self.jf.detail = 200
+            self.assertEqual(fetch(external)[0], 200)
+            self.assertEqual(CALLS[-1][1], external)
+            for index in (0, 1, 3, 4):
+                self.denied(403, SUB + str(index) + '/' + tail)
+        before = len(CALLS)
+        for query in ['Index=1', 'In%64ex=1', 'Index=2&INDEX=1', 'MediaSourceId=alt', 'ItemId=other']:
+            self.denied(403, SUB + '2/Stream.vtt?' + query)
+        self.denied(403, SUB.replace('/' + ITEM + '/Subtitles', '/alt/Subtitles') + '2/Stream.ass')
+        self.assertFalse(any('/Subtitles/' in c[1] or c[0] == 5244 for c in CALLS[before:]))
+        self.assertEqual(fetch(SUB + '2/Stream.vtt?Index=2&MediaSourceId=' + ITEM)[0], 200)
 
     def test_prefix_and_parent_paths(self):
         for bad in ['file:///file', LIBRARY.replace('9003', '5244') + 'a', LIBRARY[:-1] + '-alt/a', LIBRARY + '%2e%2e/file',
@@ -275,9 +331,21 @@ class Gateway(unittest.TestCase):
                 self.assertEqual(self.jf.posted, payload.encode())
         self.assertEqual(sum('/PlaybackInfo' in url for _, url, _ in CALLS), 2)
 
+    def test_catalog_management_and_fonts_stay_native(self):
+        for method, path in [
+                ('GET', '/Videos/a/AdditionalParts'), ('DELETE', '/Videos/a/AlternateSources'),
+                ('POST', '/Videos/MergeVersions'), ('DELETE', '/Videos/ActiveEncodings'),
+                ('DELETE', '/Videos/a/Subtitles/1'), ('POST', '/Videos/a/Subtitles'),
+                ('GET', '/Items/a/RemoteSearch/Subtitles/en'), ('POST', '/Items/a/RemoteSearch/Subtitles/id'),
+                ('GET', '/Providers/Subtitles/Subtitles/id'), ('GET', '/FallbackFont/Fonts'),
+                ('GET', '/FallbackFont/Fonts/sample')]:
+            self.assertEqual(fetch(path, method)[0], 200)
+            self.assertEqual(CALLS[-1][:2], (8097, path))
+        self.assertEqual(len(CALLS), 11)
+
     def test_no_internal_prefix_and_no_playback_probe(self):
         for path in ['/Items/' + ITEM, '/web/index.html',
-                     '/Videos/' + ITEM + '/b/Subtitles/1/Stream.srt', '/Items/a/Images/Primary']:
+                     '/Items/a/Images/Primary']:
             status, _, body = fetch(path, **{'User-Agent': 'Infuse-Direct/2'})
             self.assertEqual(status, 200)
             self.assertNotIn(LIBRARY.encode(), body)
@@ -285,7 +353,7 @@ class Gateway(unittest.TestCase):
             self.assertEqual(CALLS[-1][2]['User-Agent'], 'Infuse/2')
         self.assertEqual(fetch('/socket', Upgrade='websocket', Connection='upgrade')[0], 101)
         self.assertEqual(CALLS[-1][2]['Upgrade'], 'websocket')
-        self.assertEqual(len(CALLS), 5)
+        self.assertEqual(len(CALLS), 4)
 
 
 if __name__ == '__main__':

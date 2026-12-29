@@ -35,7 +35,7 @@ docker run -d --name pilipala-test --network host \
 - [Jellyfin 的鉴权实现](https://github.com/jellyfin/jellyfin/blob/v12.4/Jellyfin.Server.Implementations/Security/AuthorizationContext.cs) 支持 `Authorization: MediaBrowser Token="…"` 和查询参数 `ApiKey`。网关透传来客身份，不自行解析令牌。建议保持旧鉴权关闭。只有确证设备依赖旧字段且无法升级时才评估开启。旧字段包括 `X-Emby-Token`、`X-MediaBrowser-Token`、`api_key` 和旧授权头。
 - 视频和音频由 [Users/Me](https://github.com/jellyfin/jellyfin/blob/v12.4/Jellyfin.Api/Controllers/UserController.cs#L581) 和[条目详情](https://github.com/jellyfin/jellyfin/blob/v12.4/Jellyfin.Api/Controllers/UserLibraryController.cs#L82) 判定。两者必须都通过，多片源必须点明编号。拖动不额外调用会[触发 STRM 探测](https://github.com/jellyfin/jellyfin/blob/v12.4/Emby.Server.Implementations/Library/MediaSourceManager.cs#L184)的 PlaybackInfo。
 - 播放器 GET 或 POST 请求 [PlaybackInfo](https://github.com/jellyfin/jellyfin/blob/v12.4/Jellyfin.Api/Controllers/MediaInfoController.cs#L119) 也逐次检查用户和条目。按 MediaSourceId 选择，查询参数优先于正文，编号忽略大小写。已有视频流时直接返回详情里的片源、关闭转码并生成新的 32 位十六进制 PlaySessionId。无匹配时按[原生响应](https://github.com/jellyfin/jellyfin/blob/v12.4/Jellyfin.Api/Helpers/MediaInfoHelper.cs#L104)返回 NoCompatibleStream。缺视频流时保留原请求交给 Jellyfin。两条路径的 JSON 都移除 OpenList 前缀。本方案用于直放点播库，快速响应不做设备转码协商。
-- 拒绝下载和原文件接口，图片、字幕、WebSocket 和常规页面走原服务。直链只接受 OpenList 的 302，核对域名及可识别的过期时间。OpenList 不接收用户认证头。非法路径、陌生域名、过期直链或无效上游响应返回 502。禁用访问详情日志，网关只记状态码和耗时。
+- 拒绝下载、原文件、万能音频、附件和内嵌字幕。仅放行核对过的外挂字幕。图片、WebSocket 和常规页面走原服务。参见 [12.4 路由清单](gateway/ROUTES.md)。直链只接受 OpenList 的 302，核对域名及可识别的过期时间。OpenList 不接收用户认证头。非法路径、陌生域名、过期直链或无效上游响应返回 502。禁用访问详情日志，网关只记状态码和耗时。
 - [Infuse 8.5.2 更新记录](https://firecore.com/releases)提到适配 Jellyfin 12，未说明每个请求使用什么字段。试装时先关旧鉴权，实测登录、浏览、开播和拖动。排查只记录是否带标准或旧字段，禁止记录值。
 
 ## 播放抽查
