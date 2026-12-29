@@ -2,6 +2,7 @@
 import hashlib
 import os
 import re
+from codecs import BOM_UTF8, BOM_UTF16_BE, BOM_UTF16_LE
 from collections import Counter
 from contextlib import closing
 from http.client import HTTPSConnection
@@ -11,12 +12,13 @@ from urllib.parse import urlsplit
 
 from app.chain.scraping import ScrapingChain
 from app.schemas.file import FileItem
+from app.sdk.logging import logger
 
 SUB = {'.srt', '.ass', '.ssa', '.vtt'}
 LIMIT = 8 * 1024 * 1024
 TRACKS = 'CREATE TABLE IF NOT EXISTS tracks(path TEXT PRIMARY KEY, size INTEGER, mtime REAL, sha TEXT)'
 LABEL = re.compile(
-    r'(?:[. _-](?:zh(?:-cn|-tw)?|chs|cht|chi|zho|en|eng|jp|jpn|ja|ko|kor|'
+    r'(?:[. _-](?:zh(?:-cn|-tw)?|chs|cht|chi|zho|en|eng|jp|jpn|ja|ko|kor|und|'
     r'ch[st][&_ ]eng|zh-en|bilingual|双语|中英双语|中英|default|forced|foreign|sdh|[0-9a-f]{8}))+$', re.I)
 
 
@@ -44,14 +46,36 @@ def create(path, data):
         os.link(tmp.name, path)
 
 
-def profile(path, data):
-    if data.startswith((b'\xff\xfe', b'\xfe\xff')):
-        text = data.decode('utf-16', errors='replace')
-    else:
-        try:
+def subtitle(data, source=None):
+    """Return the exact local bytes and text for language detection. Never guess past a BOM."""
+    try:
+        if data.startswith(BOM_UTF8):
             text = data.decode('utf-8-sig')
-        except UnicodeError:
-            text = data.decode('gb18030', errors='replace')
+            if not text.startswith('\ufeff'):
+                return data, text
+        elif data.startswith((BOM_UTF16_LE, BOM_UTF16_BE)):
+            text = data.decode('utf-16')
+        # BOM-less UTF-16 subtitle headers have alternating ASCII and NUL bytes.
+        elif re.match(rb'(?:[\t\r\n -~]\0){4}', data):
+            text = data.decode('utf-16-le')
+        elif re.match(rb'(?:\0[\t\r\n -~]){4}', data):
+            text = data.decode('utf-16-be')
+        else:
+            try:
+                return data, data.decode('utf-8')
+            except UnicodeDecodeError:
+                text = data.decode('gb18030')
+    except UnicodeDecodeError:
+        if source:
+            logger.warning(f'字幕无法解码，保留原始字节 {source.name}')
+        return data, ''
+    text = text.lstrip('\ufeff')
+    return text.encode('utf-8-sig'), text
+
+
+def profile(path, text):
+    if isinstance(text, bytes):
+        _, text = subtitle(text)
     counts = Counter()
     for line in text.splitlines():
         if path.suffix.lower() in {'.ass', '.ssa'}:
@@ -99,12 +123,15 @@ def fetch_small(storage, item):
 
 def subtitles(video, items, storage, db):
     known, preferred, pending = {}, False, []
+    # Two source bytes may become three UTF-8 bytes. Keep the download cap unchanged.
+    local_limit = LIMIT * 3 // 2 + len(BOM_UTF8)
     for file in video.parent.iterdir():
-        if file.suffix.lower() in SUB and base(file) == video.stem and not file.is_symlink() and file.stat().st_size <= LIMIT:
-            data = file.read_bytes()
+        if (file.suffix.lower() in SUB and base(file) == video.stem
+                and not file.is_symlink() and file.stat().st_size <= local_limit):
+            data, text = subtitle(file.read_bytes())
             known[digest(data)] = file
             if '.default.' in file.name:
-                _, dual, forced, _ = profile(file, data)
+                _, dual, forced, _ = profile(file, text)
                 preferred |= dual and not forced
     if not items:
         return sorted(known)
@@ -117,13 +144,14 @@ def subtitles(video, items, storage, db):
             saved = db.execute('SELECT sha FROM tracks WHERE path=? AND size=? AND mtime=?', key).fetchone()
             if saved and saved[0] in known:
                 continue
-            data = fetch_small(storage, item)
-            lang, dual, forced, sdh = profile(path, data)
-            pending.append((not dual, forced, path.suffix.lower() != '.ass', path, key, lang, sdh, spool.tell()))
+            data, text = subtitle(fetch_small(storage, item), path)
+            lang, dual, forced, sdh = profile(path, text)
+            pending.append((not dual, forced, path.suffix.lower() != '.ass', path, key, lang, sdh,
+                            spool.tell(), len(data)))
             spool.write(data)
-        for single, forced, _, path, key, lang, sdh, offset in sorted(pending):
+        for single, forced, _, path, key, lang, sdh, offset, length in sorted(pending):
             spool.seek(offset)
-            data = spool.read(key[1])
+            data = spool.read(length)
             sha = digest(data)
             if sha not in known:
                 default = not (single or forced or preferred)

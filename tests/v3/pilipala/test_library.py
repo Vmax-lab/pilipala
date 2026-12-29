@@ -1,6 +1,7 @@
 """These run inside the unmodified MoviePilot image without network access."""
 import json
 import os
+from codecs import BOM_UTF8, BOM_UTF16_BE, BOM_UTF16_LE
 from contextlib import closing, contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -543,6 +544,102 @@ def test_subtitle_profile_uses_content_not_label():
     assert files.profile(Path('C.bilingual.zh.srt'), ('漢字です\n' * 8).encode()) == ('ja', False, False, False)
     assert files.profile(Path('C.en.ass'), DUAL.decode().encode('utf-16')) == ('zh', True, False, False)
     assert files.profile(Path('C.foreign.sdh.ass'), DUAL) == ('zh', True, True, True)
+
+
+def test_ass_keeps_utf8_and_collapses_only_leading_boms():
+    content = DUAL.replace(b'\n', b'\r\n') + b'\n' + BOM_UTF8 + b'end'
+    for count in (0, 1, 2, 3):
+        with trial() as t:
+            t.remote.files[Path(MOVIE)] = 42
+            t.sidecar('/incoming/Original.2026.ass', BOM_UTF8 * count + content)
+            t.send()
+            t.advance()
+            out = t.local().with_suffix('.bilingual.zh.default.ass')
+            assert out.read_bytes() == (BOM_UTF8 if count else b'') + content
+
+
+def test_ssa_utf16_byte_orders_preserve_text_and_mixed_newlines():
+    text = '[Script Info]\r\n[Events]\n' + DUAL.decode() + '尾行 🟢'
+    for bom, encoding in ((BOM_UTF16_LE, 'utf-16-le'), (BOM_UTF16_BE, 'utf-16-be')):
+        for prefix in (bom, b''):
+            with trial() as t:
+                t.remote.files[Path(MOVIE)] = 42
+                t.sidecar('/incoming/Original.2026.ssa', prefix + text.encode(encoding))
+                t.send()
+                t.advance()
+                assert t.local().with_suffix('.bilingual.zh.default.ssa').read_bytes() == BOM_UTF8 + text.encode()
+
+
+def test_subtitle_spool_uses_converted_lengths_and_restart_keeps_fingerprints():
+    with trial() as t:
+        t.remote.files[Path(MOVIE)] = 42
+        srt = TEXT.replace(b'\n', b'\r\n') + '𠀀'.encode()
+        raw = srt.decode().encode('gb18030')
+        vtt = b'WEBVTT\n\n' + TEXT
+        t.sidecar('/incoming/Original.2026.srt', raw)
+        t.sidecar('/incoming/Original.2026.vtt', BOM_UTF8 * 2 + vtt)
+        t.send()
+        t.advance()
+        a, b = (t.local().with_suffix('.zh.' + ext) for ext in ('srt', 'vtt'))
+        assert a.read_bytes() == BOM_UTF8 + srt and b.read_bytes() == BOM_UTF8 + vtt
+        saved = t.row("SELECT * FROM tracks WHERE path LIKE '%.srt'")
+        assert saved['size'] == len(raw) and saved['sha'] == files.digest(a.read_bytes())
+        before = [p.stat().st_mtime_ns for p in (a, b)]
+        t.restart()
+        with patch.object(files, 'fetch_small') as fetch:
+            t.app.reconcile()
+            fetch.assert_not_called()
+        assert [p.stat().st_mtime_ns for p in (a, b)] == before
+        assert [u['UpdateType'] for u in t.updates] == ['Created']
+        assert not t.row('SELECT retry FROM control')[0]
+
+
+def test_normalized_subtitle_matches_existing_copy_without_overwriting():
+    for source, existing in ((2, 1), (1, 2)):
+        with trial() as t:
+            t.remote.files[Path(MOVIE)] = 42
+            t.local().parent.mkdir(parents=True)
+            old = t.local().with_suffix('.bilingual.zh.default.ass')
+            old.write_bytes(BOM_UTF8 * existing + DUAL)
+            t.sidecar('/incoming/Original.2026.ass', BOM_UTF8 * source + DUAL)
+            t.send()
+            t.advance()
+            t.app.reconcile()
+            assert list(old.parent.glob('*.ass')) == [old]
+            assert old.read_bytes() == BOM_UTF8 * existing + DUAL
+            assert t.row('SELECT sha FROM tracks')[0] == files.digest(BOM_UTF8 + DUAL)
+
+
+def test_subtitle_expansion_does_not_relax_download_limit_or_trigger_refetch():
+    text = '测试字幕' * 12
+    raw = text.encode('gb18030')
+    with trial() as t, patch.object(files, 'LIMIT', len(raw)):
+        t.remote.files[Path(MOVIE)] = 42
+        t.sidecar('/incoming/Original.2026.srt', raw)
+        t.sidecar('/incoming/Original.2026.vtt', raw + b'\n')
+        t.send()
+        t.advance()
+        assert t.local().with_suffix('.und.srt').read_bytes() == BOM_UTF8 + text.encode()
+        assert not list(t.local().parent.glob('*.vtt'))
+        with patch.object(files, 'fetch_small') as fetch:
+            t.app.reconcile()
+            fetch.assert_not_called()
+        assert len(t.updates) == 1
+
+
+def test_broken_subtitle_copied_verbatim_with_one_warning():
+    for raw in (b'\xff', BOM_UTF16_LE + b'A', BOM_UTF8 + b'\x80'):
+        with trial() as t, patch.object(plugin.logger, 'warning') as warn:
+            t.remote.files[Path(MOVIE)] = 42
+            t.sidecar('/incoming/Original.2026.srt', raw)
+            t.send()
+            t.advance()
+            t.app.reconcile()
+            out = t.local().with_suffix('.und.srt')
+            assert list(out.parent.glob('*.srt')) == [out] and out.read_bytes() == raw
+            warn.assert_called_once()
+            assert '字幕' in str(warn.call_args)
+            assert len(t.updates) == 1
 
 
 def test_actual_openlist_subtitle_get_has_no_credentials_or_redirects():
