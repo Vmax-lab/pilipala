@@ -1,6 +1,6 @@
 # 本地直放库插件
 
-适配 [MoviePilot v3.4.0](https://github.com/jxxghp/MoviePilot/tree/v3.4.0) 的 OpenList 目录监控。它处理识别、改名和同盘移动。插件只在整理完成后读目录和字幕，在本地写 STRM、字幕、海报与简介。Jellyfin 只读这个新目录。使用自己生成或已获授权的媒体测试。
+适配 [MoviePilot v3.4.0](https://github.com/jxxghp/MoviePilot/tree/v3.4.0) 的 OpenList 目录监控。它处理识别、改名和同盘移动。插件在整理完成后和每日对账时读目录和字幕，在本地写 STRM、字幕、海报与简介。仅[升级验收](../deploy/README.md#一次性准备合成样本)会对专用目录里的合成视频执行改名和移动。Jellyfin 只读这个新目录。使用自己生成或已获授权的媒体测试。
 
 ## 并排安装
 
@@ -48,6 +48,8 @@
 |---|---|
 | `app.schemas` 的 FileItem、TransferInfo、EventType 与 TransferComplete 负载 | 目标、存储 ID 或成功标志改变会使完成事件被跳过。用真实事件契约和电影、剧集测试检查。 |
 | `Alist(storage_id).list(refresh=True, strict=True)`、`get_stream_url` | 列表参数、分页或地址结构变化会中止本批。该层提供原有专用账号及分页校验，插件不另存云盘凭据。 |
+| `Alist.rename`、`Alist.move` | 只用于升级验收的固定样本。重命名与移动分步做，同名移动不让宿主代为重命名。核查参数、返回值、同名拒绝和归位，不确定就停。 |
+| `get_api` 路由注册、API Key 验证与返回格式 | 用宿主的真实路由注册器验证无权请求不能访问，正确请求返回样本编号或归位结论。默认路径为 `/api/v1/plugin/Pilipala/`。 |
 | `MediaChain.recognize_media`、`ScrapingChain.scrape_metadata` | 身份解析或本地刮削约定改变会使晚到字幕未配对或图文未完成。需核实 .strm 后缀、分季目录、文件名和输出项。 |
 | `systemmessage.put`、宿主定时器 CronTrigger | 接口变化影响告警或定时任务注册。复验一次人工触发和一次落点不符。 |
 

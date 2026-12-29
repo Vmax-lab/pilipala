@@ -15,6 +15,14 @@ flowchart LR
     F -->|本地 STRM、字幕和元数据| C
 ```
 
+## 安装和升级
+
+按[部署手册](deploy/README.md)准备私有配置、持久目录和访问限制。用[官方镜像清单](deploy/compose.yaml)启动 OpenList、Jellyfin、nginx、MoviePilot v3。身份同步和 LDAP 由外部维护。只需要临时单独试网关时，再用下一节的方法，勿同时启动两套。
+
+- 每周用 `sh deploy/media-upgrade.sh check` 看版本，只提醒。
+- 在维护窗口按[单组件步骤](deploy/README.md#每周提醒和按需升级)运行 `sh deploy/media-upgrade.sh <组件> <版本>`。先冷备，升级后验收合成样本。OpenList 和 MoviePilot 还会在独占的测试目录内实际改名、移动并归位。
+- 验收不通过时自动启动旧版并恢复旧数据。若 `upgrade.pending` 仍在，维持停写，按[撤回步骤](deploy/README.md#失败与撤回)核对备份及样本，勿重跑命令。
+
 ## 网关试装
 
 1. Linux 宿主只把网关接到已有的 HTTPS 入口。Jellyfin 12.4 的 HTTP 服务仅绑定 `127.0.0.1:8097`，不对外发布。关闭用户转码、重封装和下载，关闭匿名访问，控制好受信代理和外部访问权限。先在独立端口验证，保留原入口。
@@ -56,6 +64,7 @@ docker run -d --name pilipala-test --network host \
 python3.12 -ISB tests/test_playback.py -v
 sh tests/nginx.sh
 sh tests/plugin.sh
+sh tests/upgrade.sh
 ```
 
 准备好脚本指定的官方镜像后，测试只在独立回环网络里运行，使用虚构用户、原版 MoviePilot、假 Jellyfin 和假 OpenList。不会公布端口或跟随直链。真实设备、长时间播放和跨网速度须在部署环境另验。

@@ -16,3 +16,4 @@ jobs:
       - run: python -ISB tests/test_playback.py -v
       - run: sh tests/nginx.sh
       - run: sh tests/plugin.sh
+      - run: sh tests/upgrade.sh

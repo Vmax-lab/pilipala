@@ -77,6 +77,26 @@ class ProbeTests(unittest.TestCase):
         self.now += advance
         return json.loads(self.path.read_text())
 
+    def test_upgrade_must_read_the_fixture_in_a_fresh_slot(self):
+        self.items = []  # No random selection in upgrade mode.
+        with patch('time.time', return_value=self.now):
+            self.assertEqual(probe.window(self.path), 0)
+            self.assertTrue(probe.main(self.path, 'item'))
+            self.assertEqual(probe.window(self.path), 600)
+            self.assertFalse(probe.main(self.path, 'item'))
+            self.sessions = [[{'NowPlayingItem': {'Id': 'active'}}]]
+            with self.assertRaises(probe.Failure):
+                probe.window(self.path)
+        self.assertFalse(any(c[2].startswith('/Items?') for c in self.calls))
+        self.assertEqual(json.loads(self.path.read_text())['reserved'], probe.SIZE)
+        with patch('time.time', return_value=self.now + 600):
+            self.sessions = [[{'NowPlayingItem': {'Id': 'active'}}]]
+            self.assertFalse(probe.main(self.path, 'item'))
+        with patch('time.time', return_value=self.now + 1200):
+            self.movie['Id'] = 'unrelated'
+            self.assertFalse(probe.main(self.path, 'item'))
+        self.assertEqual(json.loads(self.path.read_text())['reserved'], probe.SIZE)
+
     def test_range_only_no_token_and_timings(self):
         self.movie['MediaSources'] = [dict(self.movie, Id='source')]
         with patch('time.monotonic', side_effect=range(14)):

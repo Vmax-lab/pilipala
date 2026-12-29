@@ -1,4 +1,4 @@
-"""MoviePilot v3 post-transfer plugin. The stock monitor owns all remote mutations."""
+"""MoviePilot v3 post-transfer plugin. Only the stock monitor moves real media."""
 import fcntl
 import json
 import os
@@ -24,7 +24,8 @@ from app.sdk.media import MetaInfoPath, resolve_media_identity
 from app.sdk.plugin import _PluginBase
 from app.sdk.queries import list_transfer_history
 
-from .files import SUB, base, create, digest, metadata, subtitles
+from .acceptance import verify
+from .files import TRACKS, SUB, base, create, digest, metadata, subtitles
 
 LIBRARY = Path('/library')
 CONFIG = Path('/run/secrets/pilipala.json')
@@ -63,7 +64,7 @@ class Pilipala(_PluginBase):
     plugin_name = '本地直放库'
     plugin_desc = '核对整理落点，在本地生成 STRM、字幕和图文，通知 Jellyfin 并预读新片。'
     plugin_icon = 'scraper.svg'
-    plugin_version = '1.0.0'
+    plugin_version = '1.1.0'
     plugin_author = 'pilipala'
     plugin_config_prefix = 'pilipala_'
     auth_level = 1
@@ -84,10 +85,10 @@ class Pilipala(_PluginBase):
                 not re.fullmatch(r'http://127\.0\.0\.1:9003/d/.+/', self.prefix) or not self.cfg['jellyfin_key']):
             raise ValueError('请检查存储、目录、回环前缀与入库密钥')
         with closing(self.database()) as db:
+            db.execute(TRACKS)
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS work(path TEXT PRIMARY KEY, src TEXT, size INTEGER, due INTEGER,
                     rev INTEGER DEFAULT 1, signature TEXT, warm INTEGER, misses INTEGER DEFAULT 0);
-                CREATE TABLE IF NOT EXISTS tracks(path TEXT PRIMARY KEY, size INTEGER, mtime REAL, sha TEXT);
                 CREATE TABLE IF NOT EXISTS control(id INTEGER PRIMARY KEY, scan INTEGER, retry INTEGER, established INTEGER);
                 INSERT OR IGNORE INTO control VALUES(1,0,0,0);
             """)
@@ -204,6 +205,9 @@ class Pilipala(_PluginBase):
                     raise ConnectionError
                 return json.loads(response.read() or b'{}')
 
+    def strm(self, path):
+        return (self.prefix + quote(str(path.relative_to(self.movies.parent)))).encode()
+
     def publish(self, db, row, tracks):
         path = Path(row['path'])
         local = self.local(path)
@@ -222,7 +226,7 @@ class Pilipala(_PluginBase):
         if sum(self.video(p) and p.stem == path.stem for p in folder) != 1:
             raise FileExistsError
         local.parent.mkdir(parents=True, exist_ok=True)
-        create(local, (self.prefix + quote(str(path.relative_to(self.movies.parent)))).encode())
+        create(local, self.strm(path))
         # Publication and warming must survive a failed or interrupted scrape.
         if not row['signature']:
             self.jelly('/Library/Media/Updated', {'Updates': [{'Path': str(local), 'UpdateType': 'Created'}]})
@@ -327,5 +331,24 @@ class Pilipala(_PluginBase):
     def get_page(self):
         return []
 
+    def _accept(self, move):
+        if self.enabled:
+            try:
+                with (self.state / 'run.lock').open('a') as lock, closing(self.database()) as db:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    if db.execute('SELECT 1 FROM control WHERE retry>? OR scan>0', (time(),)).fetchone():
+                        return None
+                    return verify(self, LIBRARY, move)
+            except Exception as error:
+                logger.warning(f'入库验收失败，请检查专用样本 ({type(error).__name__})')
+        return None
+
+    def check_sample(self):
+        return self._accept(False)
+
+    def move_sample(self):
+        return self._accept(True)
+
     def get_api(self):
-        return []
+        return [{'path': '/check', 'endpoint': self.check_sample, 'methods': ['POST']},
+                {'path': '/roundtrip', 'endpoint': self.move_sample, 'methods': ['POST']}]

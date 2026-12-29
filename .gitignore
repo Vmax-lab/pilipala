@@ -15,3 +15,7 @@ pilipala.json
 *.key
 *.db*
 /secrets/
+*.token
+*.pending
+*.env.new
+network.xml

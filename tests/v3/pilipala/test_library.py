@@ -198,7 +198,7 @@ def trial():
             t = Trial(root, remote)
             with patch.object(plugin, 'time', lambda: t.now), patch.object(files, 'ScrapingChain', lambda: t), \
                  patch.object(plugin, 'list_transfer_history', lambda *a: QueryPage(items=t.history, total=len(t.history))), \
-                 patch.object(files, 'fetch_subtitle', lambda cloud, f: t.subs[Path(f.path)]), \
+                 patch.object(files, 'fetch_small', lambda cloud, f: t.subs[Path(f.path)]), \
                  patch.object(plugin, 'MediaChain') as lookup:
                 lookup.return_value.recognize_media.return_value = None
                 yield t
@@ -462,11 +462,11 @@ def test_actual_openlist_subtitle_get_has_no_credentials_or_redirects():
         remote.files[Path(sub.path)] = sub.size
         stream = conn.return_value.getresponse.return_value.__enter__.return_value
         stream.status, stream.read.return_value = 200, DUAL
-        assert files.fetch_subtitle(cloud, sub) == DUAL
+        assert files.fetch_small(cloud, sub) == DUAL
         conn.return_value.request.assert_called_once_with('GET', '/sub')
         stream.status = 302
         try:
-            files.fetch_subtitle(cloud, sub)
+            files.fetch_small(cloud, sub)
         except ConnectionError:
             pass
         else:
@@ -629,3 +629,115 @@ def test_late_subtitle_for_existing_import_needs_a_unique_release():
         t.sidecar('/incoming/合成 (2026).ass', DUAL)
         t.app.reconcile()
         assert not list(plugin.LIBRARY.rglob('*.ass'))
+
+
+@contextmanager
+def fixture():
+    with trial() as t:
+        media = b'0' * 2_000_000
+        t.check = Path('/media/_pilipala-check')
+        t.clip = t.check / 'in/clip.mp4'
+        t.track = t.check / 'in/clip.srt'
+        t.sidecar(t.clip, media)
+        t.subs[t.check / 'out/trial.mp4'] = media
+        t.sidecar(t.track, TEXT)
+        t.app.cfg.update(sample_title='Fixture (2026)', sample_sha256=files.digest(media), sample_item='1'*32)
+        t.registered = plugin.LIBRARY / '_pilipala-check/clip.strm'
+        t.registered.parent.mkdir(parents=True)
+        t.registered.write_bytes(t.app.strm(t.clip))
+        t.index[str(t.registered)] = {'Path': str(t.registered), 'Id': t.app.cfg['sample_item']}
+        t.remote.files[Path(MOVIE)] = 42
+        yield t
+
+
+def test_upgrade_sample_is_read_only_and_not_a_real_job():
+    with fixture() as t:
+        before = dict(t.remote.files)
+        api = t.app.get_api()
+        assert [a['path'] for a in api] == ['/check', '/roundtrip']
+        assert all(a['methods'] == ['POST'] and not a.get('allow_anonymous') for a in api)
+        assert api[0]['endpoint']() == '1'*32
+        assert t.images == ['Fixture (2026).strm']
+        assert t.updates == [{'Path': str(t.registered), 'UpdateType': 'Modified'}]
+        assert t.remote.files == before and {op for op, _ in t.remote.calls} == {'list'}
+        assert not t.row() and not t.row('SELECT * FROM tracks')
+        assert not list(plugin.LIBRARY.rglob('*.nfo'))
+        t.updates.clear()
+        t.index[str(t.registered)]['Path'] = str(t.local())
+        assert not t.app.check_sample() and not t.updates
+        t.registered.write_text('unrelated')
+        assert not t.app.check_sample() and not t.updates
+
+
+def test_upgrade_move_roundtrip_only_exact_sample():
+    with fixture() as t:
+        before = dict(t.remote.files)
+        assert t.app.move_sample() == 'returned'
+        writes = [(op, data) for op, data in t.remote.calls if op != 'list']
+        assert [op for op, _ in writes] == ['rename', 'move', 'move', 'rename']
+        assert all('/media/_pilipala-check/' in json.dumps(d) and 'overwrite' not in d for _, d in writes)
+        assert t.remote.files == before and not t.updates and not t.row()
+
+
+def test_upgrade_move_rejects_wrong_hash_extra_entries_overlap_and_lock():
+    with fixture() as t:
+        before = dict(t.remote.files)
+        with patch.dict(t.app.cfg, sample_sha256='0'*64):
+            assert not t.app.move_sample()
+        for extra in ('in/trial.mp4', 'out/trial.mp4', 'out/.unrelated'):
+            with patch.dict(t.remote.files, {t.check / extra: 4}):
+                assert not t.app.move_sample()
+        with patch.object(t.app, 'inbox', t.check / 'in'):
+            assert not t.app.move_sample()
+        with (t.root / 'run.lock').open('a') as held:
+            plugin.fcntl.flock(held, plugin.fcntl.LOCK_EX)
+            assert not t.app.move_sample()
+        with closing(t.app.database()) as db:
+            db.execute('UPDATE control SET retry=?', (t.now+600,))
+        assert not t.app.move_sample()
+        assert t.remote.files == before and {op for op, _ in t.remote.calls} == {'list'}
+
+
+def test_upgrade_unexpected_content_must_not_be_moved_back():
+    with fixture() as t:
+        t.subs[t.check / 'out/trial.mp4'] = b'x' * 2_000_000
+        assert not t.app.move_sample()
+        assert [op for op, _ in t.remote.calls if op != 'list'] == ['rename', 'move']
+
+
+def test_upgrade_return_refused_stops_without_retry_or_delete():
+    with fixture() as t:
+        request = t.remote.post_res
+        def fail_once(url, json):
+            if json.get('dst_dir') == str(t.clip.parent):
+                t.remote.reject['move'] = 403
+            return request(url, json)
+        t.remote.post_res = fail_once
+        assert not t.app.move_sample()
+        assert [op for op, _ in t.remote.calls if op != 'list'] == ['rename', 'move', 'move']
+        assert t.clip not in t.remote.files and t.check / 'out/trial.mp4' in t.remote.files
+        assert t.remote.files[Path(MOVIE)] == 42
+
+
+def test_upgrade_endpoints_use_stock_auth_and_response_format():
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from app.adapters.web.plugin.routes import FastAPIDynamicRouteRegistry
+    from app.adapters.web.security import access
+    from app.runtime.extensions.plugin.projection import PluginProjection
+    with fixture() as t, patch.object(access, 'get_runtime_setting', return_value='test_key'), \
+            patch.object(access, 'validate_api_credential_identity') as active:
+        web = FastAPI()
+        pid = type(t.app).__name__
+        routes = FastAPIDynamicRouteRegistry(web, lambda: [pid], PluginProjection({pid: t.app}).apis,
+                                            None, access.verify_apikey, '/api/v1/plugin', plugin.logger)
+        routes.update(pid, 'add')
+        with TestClient(web) as client:
+            url = '/api/v1/plugin/Pilipala/'
+            headers = {'X-API-KEY': 'test_key'}
+            assert client.post(url+'check').status_code == 401
+            assert client.post(url+'roundtrip', headers={'X-API-KEY': 'incorrect'}).status_code == 401
+            assert not t.remote.calls
+            assert client.post(url+'check', headers=headers).text == '"'+('1'*32)+'"'
+            assert client.post(url+'roundtrip', headers=headers).text == '"returned"'
+            assert active.call_count == 2

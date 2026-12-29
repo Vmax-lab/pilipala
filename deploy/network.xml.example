@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<NetworkConfiguration>
+  <EnableIPv4>true</EnableIPv4>
+  <EnableIPv6>false</EnableIPv6>
+  <EnableHttps>false</EnableHttps>
+  <EnableUPnP>false</EnableUPnP>
+  <AutoDiscovery>false</AutoDiscovery>
+  <InternalHttpPort>8097</InternalHttpPort>
+  <PublicHttpPort>8097</PublicHttpPort>
+  <LocalNetworkAddresses>
+    <string>127.0.0.1</string>
+  </LocalNetworkAddresses>
+</NetworkConfiguration>

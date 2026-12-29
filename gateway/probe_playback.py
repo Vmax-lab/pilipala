@@ -143,7 +143,7 @@ def save(path, state):
     tmp.replace(path)
 
 
-def run(path, now):
+def run(path, now, sample_id=None):
     state = json.loads(path.read_text()) if path.exists() else {}
     slot, day = now // 600, (now + 8 * 3600) // 86400
     if slot <= state.get('slot', -1) or now < state.get('retry_at', 0):
@@ -168,12 +168,14 @@ def run(path, now):
         if measure('会话', busy):
             state.update(skipped='观看中')
             return save(path, state)
-        choice = measure('片库', choose)
+        choice = (sample_id, None) if sample_id else measure('片库', choose)
         if not choice:
             state.update(skipped='无编码信息')
             return save(path, state)
         item, source = choice
         info = measure('条目', jellyfin, f'/Items/{item}')
+        if sample_id and info['Id'] != sample_id:
+            raise Failure('验收条目不匹配')
         sources = info['MediaSources']
         if not source and len(sources) == 1:
             source = sources[0]['Id']
@@ -212,19 +214,34 @@ def run(path, now):
         if state['notify_ok']:
             state['alerted'] = bad
     save(path, state)
+    return state['ok']
 
 
-def main(path=STATE):
+def window(path=STATE):
+    now = int(time.time())
+    state = json.loads(path.read_text()) if path.exists() else {}
+    if busy() or now < state.get('retry_at', 0) or state.get('slot', -1) > now // 600:
+        raise Failure('当前不能升级')
+    return max(0, (state.get('slot', -1) + 1) * 600 - now)
+
+
+def main(path=STATE, sample_id=None):
     os.umask(0o077)
     with path.with_suffix('.lock').open('a') as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return
-        run(path, int(time.time()))
+        return run(path, int(time.time()), sample_id)
 
 
 if __name__ == '__main__':
     import signal
+    import sys
     signal.alarm(120)
-    main()
+    if len(sys.argv) == 1:
+        main()
+    elif sys.argv[1] == 'window':
+        print(window())
+    elif not re.fullmatch('[0-9a-f]{32}', sys.argv[1]) or not main(sample_id=sys.argv[1]):
+        sys.exit(1)

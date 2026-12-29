@@ -14,6 +14,7 @@ from app.schemas.file import FileItem
 
 SUB = {'.srt', '.ass', '.ssa', '.vtt'}
 LIMIT = 8 * 1024 * 1024
+TRACKS = 'CREATE TABLE IF NOT EXISTS tracks(path TEXT PRIMARY KEY, size INTEGER, mtime REAL, sha TEXT)'
 LABEL = re.compile(
     r'(?:[. _-](?:zh(?:-cn|-tw)?|chs|cht|chi|zho|en|eng|jp|jpn|ja|ko|kor|'
     r'ch[st][&_ ]eng|zh-en|bilingual|双语|中英双语|中英|default|forced|foreign|sdh|[0-9a-f]{8}))+$', re.I)
@@ -78,7 +79,7 @@ def profile(path, data):
     return (langs or ['und'])[0], 'zh' in langs and len(langs) > 1, bool({'forced', 'foreign'} & set(flags)), 'sdh' in flags
 
 
-def fetch_subtitle(storage, item):
+def fetch_small(storage, item):
     stream = storage.get_stream_url(item)
     if not stream:
         raise ConnectionError
@@ -116,7 +117,7 @@ def subtitles(video, items, storage, db):
             saved = db.execute('SELECT sha FROM tracks WHERE path=? AND size=? AND mtime=?', key).fetchone()
             if saved and saved[0] in known:
                 continue
-            data = fetch_subtitle(storage, item)
+            data = fetch_small(storage, item)
             lang, dual, forced, sdh = profile(path, data)
             pending.append((not dual, forced, path.suffix.lower() != '.ass', path, key, lang, sdh, spool.tell()))
             spool.write(data)

@@ -1,0 +1,22 @@
+#!/bin/sh
+# Parse the public example with the official Compose client. No socket or engine in either test.
+set -eu
+cd "$(dirname "$0")/.."
+cli=docker:29-cli@sha256:cc8dfc3346c62e18fef4a763004e6a4a09edbe23c2796b5a531bc416fea27439
+python=python:3.12-alpine@sha256:3ed2b2d6f92e4b4fce1ae0ea0e6759f05799626387ec288962e947565ab7d3dc
+export COPYFILE_DISABLE=1
+tar -cf - deploy/compose.yaml deploy/media.env.example |
+    docker run --rm --network none --tmpfs /test -w /test -i --entrypoint sh "$cli" -ec '
+        tar xf -
+        cd deploy
+        compose() { docker compose --env-file media.env.example -p pilipala -f compose.yaml "$@"; }
+        compose version
+        compose config --images | sort >actual
+        printf "%s\n" jellyfin/jellyfin:12.4 jxxghp/moviepilot-v3:3.4.0 nginx:1.31.11-alpine openlistteam/openlist:v4.2.2 | cmp - actual
+        export JELLYFIN_VERSION=12.4.1
+        compose config --images | grep -qx jellyfin/jellyfin:12.4.1
+    '
+tar -cf - deploy/compose.yaml deploy/media.env.example deploy/media-upgrade.sh \
+    gateway/probe.sh gateway/probe_playback.py plugin tests/upgrade-busybox.sh |
+    docker run --rm --network none --tmpfs /test:exec -w /test -i --entrypoint sh "$python" \
+        -ec 'tar xf -; sh tests/upgrade-busybox.sh'
