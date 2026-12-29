@@ -330,3 +330,44 @@ def test_anime_paths():
         assert run(path).action == "hold", path
     paths = [file("云灯环线 S01E01-E02 BD.mkv"), file("云灯环线 S01E02 WEB.mkv")]
     assert all(v.action == "hold" for v in judge(paths, {p.path: {"candidates": [A]} for p in paths}, []))
+
+
+def test_release_boundaries():
+    # R1. A marker may itself carry a release revision. Names take precedence over markers.
+    for mark in ("NCEDv2", "[NCOPv2]", "[CMv2]", "[TVCM]", "預告", "予告編", "幕後", "先导片",
+                 "MV", "PVv2", "SPOT", "主题曲", "15sCM", "NC-OP", "Creditless Ending"):
+        v = run(f"云灯环线 S01E01 {mark}.mkv")
+        assert v.action in {"ignore", "hold", "extra"}, (mark, v)
+    for title in ("CM Girl", "CMYK", "OPERA", "Space Station", "Trailer Park", "Sample Days"):
+        assert run(f"{title} S01E01v2.mkv", [dict(A, title=title)]).label == "v2", title
+    mp = dict(kind="episode", media_id=A["media_id"], season=1, episodes=[1])
+    group = dict(id="g", season=0)
+    # R2 and R4. A directory alone cannot select a release mapping.
+    for token, season, episode in (("S03_Part2_01", 3, 11), ("/Season 03/Part2_01", 3, 11),
+                                   ("S03E01 後半", 3, 11), ("/Season 00/OVA01", 0, 7),
+                                   ("/Season 00/SP01", 0, 7), ("/Season 00/OAD01", 0, 7)):
+        path = "云灯环线" + ("" if token.startswith("/") else " ") + token + ".mkv"
+        original = A["seasons"][str(season)][str(episode)]
+        candidate = dict(A, groups={"g": {"0": {"1": [original]}}})
+        assert run(path, [candidate], mp=mp).action == "hold", path
+        v = run(path, [candidate], mp=mp, group=group)
+        assert (v.season, v.episodes) == (season, (episode,)), v
+    assert run("云灯环线/Season 00/07.mkv").episodes == (7,)
+    # R3. Do not harvest a single bare number from an incomplete or ambiguous range.
+    for suffix in ("S01E01a", "S01E01b", "S01E01-12合集", "S01E01 第2部", "S01E01 Part_2",
+                   "S01E01 (下)", "S01E01 [上]", "S01E01 先行版", "前篇 01", "特别节目 01"):
+        assert run(f"云灯环线 {suffix}.mkv", mp=mp).action == "hold", suffix
+    for subpath in ("Season 01/01-12合集", "Season 01/第01集(下)", "另一部 S01E01",
+                    "S01-S04/01", "S01-S04 Complete/01", "S02-S03/S01/01"):
+        assert run(f"云灯环线/{subpath}.mkv", mp=mp).action == "hold", subpath
+    for name in ("云灯环线S01E03", "云灯环线第一季第3话", "云灯环线/第一季/第3話"):
+        assert run(name + ".mkv").episodes == (3,), name
+    # R5. An explicit second number must agree with the default episode ID, even on recaps.
+    table = {"1": [A["seasons"]["1"]["1"]], "26": [A["seasons"]["2"]["1"]], "27": [A["seasons"]["2"]["2"]]}
+    candidate = dict(A, groups={"g": {"0": table}})
+    for number in (26, 27):
+        v = run(f"云灯环线 S02E01 [{number}] 总集篇.mkv", [candidate], group=group)
+        if number == 26:
+            assert (v.season, v.episodes) == (2, (1,))
+        else:
+            assert v.action == "hold"

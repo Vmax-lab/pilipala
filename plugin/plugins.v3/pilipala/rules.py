@@ -54,23 +54,25 @@ def _int(value, minimum=1):
 
 
 def _word(pattern, text):
-    return re.search(r"(?<![a-z0-9])(?:" + pattern + r")(?![a-z])", text)
+    return re.search(r"(?<![a-z0-9])(?:" + pattern + r")(?=v\d+|[^a-z]|$)", text)
 
 
 def _skip(text):
-    return _word(r"bdmenu|(?:top[. _-]*)?menu|cm|sample|scans?", text) or re.search(r"菜单|样片|广告片", text)
+    return _word(r"bdmenu|(?:top[. _-]*)?menu|(?:tv[. _-]*)?cm|sample|scans?", text) or re.search(
+        r"菜单|菜單|样片|樣片|广告片|廣告片|\d+s[. _-]*cm\b", text)
 
 
 def _extra(text):
-    if _word(r"pv|trailers?|teasers?", text) or re.search(r"预告|先行映像", text):
+    if _word(r"pv|trailers?|teasers?|promos?|(?:tv[. _-]*)?spot", text) or re.search(
+            r"预告|預告|予告|先行映像|先导片|先導片", text):
         return "trailers"
-    if _word(r"nc(?:op|ed)|creditless[. _-]*(?:opening|ending|op|ed)", text) or re.search(r"无字幕片[头尾]", text):
+    if _word(r"nc[. _-]*(?:op|ed)|creditless[. _-]*(?:opening|ending|op|ed)", text) or re.search(r"无字幕片[头尾]", text):
         return "featurettes"
-    if _word(r"interviews?", text) or "访谈" in text:
+    if _word(r"interviews?", text) or re.search(r"访谈|訪談", text):
         return "interviews"
-    if _word(r"behind[. _-]*the[. _-]*scenes|making[. _-]*of", text) or "幕后" in text:
+    if _word(r"behind[. _-]*the[. _-]*scenes|making[. _-]*of", text) or re.search(r"幕后|幕後", text):
         return "behind the scenes"
-    if _word(r"bonus|extras?|featurettes?|op|ed", text) or "花絮" in text:
+    if _word(r"bonus|extras?|featurettes?|op|ed|mv", text) or re.search(r"花絮|主题曲|主題曲", text):
         return "extras"
     return ""
 
@@ -85,7 +87,7 @@ def _title_text(stem, candidate):
     if not patterns:
         return None
     choice = "|".join(sorted(patterns, key=lambda p: (-len(p), p)))
-    pattern = r"(?<![^\W_])(?:" + choice + r")(?![^\W_])"
+    pattern = r"(?<![^\W_])(?:" + choice + r")(?=[\W_]|$|第|s\d{1,3}e\d)"
     value, hits = re.subn(pattern, lambda m: " " * len(m[0]), stem)
     return value if hits else None
 
@@ -96,10 +98,12 @@ _DIGITS = "零一二三四五六七八九"
 _NUM = r"[\d零〇一二两三四五六七八九十百]+"
 _SEASON = re.compile(r"(?<![a-z0-9])s(?:eason)?[ ._-]*(\d{1,3})(?!\d)|第(" + _NUM +
                      r")[季期]|(?<!\d)(\d{1,3})(?:st|nd|rd|th)[. _-]+season\b|(?<!\w)(\d{1,2})(?=x\d{1,3}\b)")
-_BUNDLE = re.compile(r"\bs\d{1,3}[-~]s\d{1,3}\b|\[\d+[-~]\d+[^]]*\]")
-_SEGMENT = re.compile(r"\b(?:i{2,3}|iv|vi{0,3}|(?:the[ ._-]*)?final[ ._-]*season|(?:part|cour)[. _-]*(?:\d+|[iv]+)"
-                      r"|\d+(?:st|nd|rd|th)[. _-]*cour|track)\b|最终季|最終季|完结季|[上下后前]半|クール|新篇|续篇")
-_SPECIAL = r"(?<![a-z])(?:ova|oad|specials?|sps?)(?![a-z])|特别篇|特別篇|特典|总集篇|總集篇|番外|完结篇|序章|recap"
+_SEASONS = re.compile(r"(?<![a-z0-9])s(\d{1,3})[-~]s(\d{1,3})(?!\d)")
+_BUNDLE = re.compile(_SEASONS.pattern + r"|\[\d+[-~]\d+[^]]*\]")
+_SEGMENT = re.compile(r"(?<![a-z0-9])(?:i{2,3}|iv|vi{0,3}|(?:the[ ._-]*)?final[ ._-]*season|(?:part|cour|pt)[. _-]*(?:\d+|[iv]+)"
+                      r"|\d+(?:st|nd|rd|th)[. _-]*cour|track)(?![a-z0-9])|最终季|最終季|完结季|[上下后後前]半|"
+                      r"クール|新篇|续篇|第" + _NUM + r"部")
+_SPECIAL = r"(?<![a-z])(?:ova|oad|ona|specials?|sps?)(?=v\d+|[^a-z]|$)|特[别別]|特典|[总總]集篇|番外|完结篇|[前后後]篇|序章|recap"
 
 
 def _number(text):
@@ -119,7 +123,10 @@ def _season(text):
     text = _BUNDLE.sub(" ", directory) + "/" + stem
     numbers = {_number(next(x for x in m.groups() if x)) for m in _SEASON.finditer(text)}
     _require(len(numbers) <= 1, "文件与目录的季号冲突。")
-    return next(iter(numbers), None)
+    season = next(iter(numbers), None)
+    for first, last in _SEASONS.findall(directory):
+        _require(season is not None and int(first) <= season <= int(last), "多季合集里缺少唯一的季号。")
+    return season
 
 
 def _identity(c):
@@ -211,6 +218,9 @@ def _key(raw):
 
 def _release(stem, text):
     leaf = text.rsplit("/", 1)[-1]
+    _require(not re.search(r"合集|先行版|[（(\[\s][上下][）)\]]|(?:集|话|話)[上下]$|"
+                           r"\d+\s*[-~]\s*\d+(?:话|集|話|完)|(?<![a-z])e(?:p)?\d+[a-d](?![a-z])", leaf),
+             "范围或分片不明确。")
     clean = _NO_NUMBER.sub(_blank, leaf)
     clean = _SEGMENT.sub(_blank, clean)
     clean = re.sub(r"第" + _NUM + "クール", _blank, clean)
@@ -219,10 +229,10 @@ def _release(stem, text):
     clean = _SEASON.sub(_blank, clean)
     chapters = list(_CHAPTER.finditer(clean))
     clean = _CHAPTER.sub(_blank, clean)
+    if explicit and re.search(r"(?<![a-z0-9])s0+e\d+", leaf):
+        clean = re.sub(r"[总總]集篇\s+\d{1,2}(?![.\d])", _blank, clean)
     clean = re.sub(_SPECIAL, _blank, clean)
     bare = list(_BARE.finditer(clean))
-    if explicit and re.search(r"[总總]集篇", leaf):
-        bare = []
     others = chapters + bare
     _require(len(explicit) <= 1 and len(others) <= 1, "存在多组集号，需核对编号关系。")
     local = ()
@@ -323,9 +333,13 @@ def _resolve(candidate, entry, release, text, season, memory, extension):
         _require(not local or confirmed == (season, local), "季内号和发行号指向不同集。")
         return confirmed
     _require(not local and not _SEGMENT.search(text), "分段或并列编号缺少已核映射。")
-    _require(not re.search(_SPECIAL, _BUNDLE.sub("", text)) or season == 0 or
-             (season is not None and re.search(r"[总總]集篇", text) and _EXPLICIT.search(text)),
-             "特别篇的发行号需核对原单集。")
+    markers = _BUNDLE.sub("", text)
+    if re.search(_SPECIAL, markers):
+        leaf = text.rsplit("/", 1)[-1]
+        _require(season is not None and _EXPLICIT.search(leaf) and
+                 (season == 0 or (re.search(r"[总總]集篇", leaf) and
+                                  not re.search(_SPECIAL, re.sub(r"[总總]集篇", "", markers)))),
+                 "特别篇的发行号需核对原单集。")
     _require(all(k.isdecimal() for k in keys), "小数集缺少已核映射。")
     episodes = tuple(map(int, keys))
     mp = entry.get("mp")
@@ -381,6 +395,8 @@ def _video(path, stem, ext, entry, memory):
     root, folder = _location(candidate)
     name = path.rsplit("/", 1)[-1]
     title = candidate["title"]
+    if _skip(text):
+        return Verdict(path, "ignore", "ignore", reason="菜单、广告或样片无需整理。")
     label = _extra(text)
     if label or (override and override["kind"] == "extra"):
         _require(not override or override["kind"] == "extra", "附加内容不可强制归为正片。")
@@ -392,6 +408,10 @@ def _video(path, stem, ext, entry, memory):
             folder += f"/Season {season:02d}" if root == "anime" else f"/Season {season}"
         label = label or "extras"
         return Verdict(path, "extra", "extra", mid, root, season, (), f"{folder}/{label}/{name}", label)
+    leaf = text.rsplit("/", 1)[-1]
+    if not override and stem.rsplit("/", 1)[-1] == leaf:
+        _require(re.match(r"^[\W_]*(?:(?:ep?(?:isode)?|s(?:eason)?|ova|oad|sp|track)[. _-]*\d|第|\d)", _SEGMENT.sub(" ", leaf)),
+                 "文件名未与节目目录的标题对应。")
     if kind == "movie":
         _require(override or (entry.get("mp") and season is None and not _EXPLICIT.search(text)
                              and not _CHAPTER.search(text) and not re.search(_SPECIAL, text)),
@@ -407,8 +427,8 @@ def _video(path, stem, ext, entry, memory):
                  _remembered(memory, _scope(candidate, release, ext), release.keys, _index(candidate)),
                  "篇章别名缺少对应季的依据。")
     season, episodes = _resolve(candidate, entry, release, text, season, memory, ext)
+    label = _version(unicodedata.normalize("NFKC", path.rsplit(".", 1)[0]), text)
     if root == "anime":
-        label = _version(unicodedata.normalize("NFKC", path.rsplit(".", 1)[0]), text)
         serial = f"S{season:02d}" + "-".join(f"E{n:02d}" for n in episodes)
         suffix = f" - {label}" if label else ""
         dest = f"{folder}/Season {season:02d}/{title} {serial}{suffix}.{ext}"
@@ -440,11 +460,14 @@ def _one(file, facts, memory):
             return Verdict(path, "ignore", "ignore", reason="保留原字幕，按来源另行配对。")
         _require(suffix not in {"sup", "idx", "sub"}, "图片字幕待配对。")
         if suffix in {"part", "tmp", "crdownload", "ttf", "otf", "ttc", "jpg", "png", "bdmv"} or (
-                suffix == "zip" and _word(r"fonts?", stem)) or _skip(stem):
+                suffix == "zip" and _word(r"fonts?", stem)) or (
+                _skip(stem) and (suffix == "m2ts" or not entry.get("candidates"))):
             return Verdict(path, "ignore", "ignore", reason="未完成或无需整理。")
         _require(dot and suffix in {"mkv", "mp4", "m4v", "avi", "ts", "mov", "wmv", "flv", "webm"},
                  "原盘或未识别文件，请核对。")
         row = _video(path, stem, ext, entry, memory)
+        if row.action == "ignore":
+            return row
         _safe(row.dest)
         return guard_version(row, entry.get("late_version", False),
                              (entry.get("correction") or {}).get("accept_version", False))
