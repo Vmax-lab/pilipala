@@ -118,6 +118,36 @@ class Gateway(unittest.TestCase):
         for marker in [LIBRARY, SIGN, TOKEN, '127.0.0.1']:
             self.assertNotIn(marker.encode(), body)
 
+    def test_forwarded_address_on_login_and_playback_checks(self):
+        host = 'media.example.invalid'
+        for client in ('198.51.100.8', '2001:db8::8'):
+            CALLS.clear()
+            # The trusted ingress replaces XFF. Even with a prefix only its last address counts.
+            headers = {'Host': host, 'X-Forwarded-For': '192.0.2.1, ' + client,
+                       'X-Real-IP': '192.0.2.2', 'X-Forwarded-Host': 'bad.invalid',
+                       'X-Forwarded-Proto': 'http', 'Forwarded': 'for=192.0.2.3'}
+            login = '/Users/AuthenticateByName'
+            self.assertEqual(fetch(login, method='POST', auth=None, **headers)[0], 200)
+            self.assertEqual(fetch(**headers)[0], 302)
+            calls = [(urlsplit(url).path, h) for port, url, h in CALLS if port == 8097]
+            self.assertEqual([path for path, _ in calls], [login, '/Users/Me', '/Items/' + ITEM])
+            for _, h in calls:
+                self.assertEqual(h.get('Host'), host)
+                self.assertEqual(h.get('X-Forwarded-Host'), host)
+                self.assertEqual(h.get('X-Forwarded-Proto'), 'https')
+                self.assertEqual(h.get('X-Forwarded-For'), client)
+                self.assertEqual(h.get('X-Real-IP'), client)
+                self.assertNotIn('Forwarded', h)
+
+    def test_untrusted_peer_cannot_choose_client_ip(self):
+        conn = HTTPConnection('127.0.0.1', 9002, timeout=3, source_address=('127.0.0.2', 0))
+        self.addCleanup(conn.close)
+        conn.request('GET', '/System/Info/Public',
+                     headers={'X-Forwarded-For': '192.0.2.1', 'X-Real-IP': '192.0.2.2'})
+        self.assertEqual(conn.getresponse().status, 200)
+        for name in ('X-Forwarded-For', 'X-Real-IP'):
+            self.assertEqual(CALLS[-1][2].get(name), '127.0.0.2')
+
     def test_login_and_revocation_no_cache(self):
         self.denied(401, auth=None)
         self.denied(401, auth=KEY + 'bad')
