@@ -1173,3 +1173,138 @@ def test_intake_renamed_replacement_does_not_block_unrelated_episode():
         intake.round(app)
         assert cloud.commits == [8] and current in cloud.files
         assert any(r['item_id'] == row['item_id'] for r in intake.held(app))
+
+
+@contextmanager
+def episode_range_fixture():
+    from app.plugins.pilipala import rules
+
+    with fixture() as (app, cloud), patch.object(intake, '_rules', return_value=rules):
+        cloud.files.clear()
+        catalog = dict(SHOW, seasons={'1': {str(i): 100+i for i in range(1, 13)}})
+
+        def gather(files):
+            return {f.path: {'candidates': [dict(catalog)]} for f in files}
+
+        def manual(body):
+            src = body['fileitem']['path']
+            with closing(app.database()) as db:
+                dest, = db.execute('SELECT dest FROM intake WHERE src=? AND slot IS NOT NULL', (src,)).fetchone()
+            nums = list(map(int, body['episode_detail'].split('-')))
+            row = dict(source=src, source_storage='remote', target=dest, type='电视剧', success=True,
+                       season=body['season'], episode=nums[0], episode_end=nums[-1])
+            cloud.requests.append(body['preview'])
+            if not body['preview']:
+                assert dest not in cloud.files and Path(src).name == Path(dest).name
+                cloud.files[dest] = cloud.files.pop(src).model_copy(update=dict(path=dest))
+                cloud.moves += 1
+                row['state'] = 'completed'
+            return dict(success=True, data=dict(items=[row]))
+
+        def arrive(*names):
+            for name in names:
+                path = '/in/' + name + '.mkv'
+                cloud.files[path] = item(path)
+            intake.round(app)
+            intake.round(app)
+
+        with patch.object(facts, 'gather', gather), patch.object(intake, '_manual', manual):
+            yield app, cloud, arrive
+
+
+def test_intake_range_split_packages_and_existing_library_both_orders():
+    pair = 'Demo S01E07-E08 BD 1080p'
+    for apart in (False, True):
+        for n in (7, 8):
+            single = f'Demo S01E{n:02d} WEB 720p'
+            for first, second in ((single, pair), (pair, single)):
+                with episode_range_fixture() as (app, cloud, arrive):
+                    if apart:
+                        arrive(first)
+                        arrive(second)
+                    else:
+                        arrive(first, second)
+                    assert cloud.moves == 1, (apart, first, second, cloud.moves)
+                    row, = intake.held(app)
+                    assert row['reason'] == f'和已收下的 S01E{n:02d} 重叠，不能同时上架', row
+                    assert not row.get('late_version') and '/in/'+row['path'] in cloud.files
+                    episodes = [7, 8] if second == pair else [n]
+                    args = (app, row['item_id'], 91, 'episode', 1, episodes, False)
+                    assert not intake.correct(*args, actor='admin', accept_version=True)['ok']
+                    assert not intake.correct(*args, actor='admin')['ok']
+                    assert cloud.moves == 1
+
+
+def test_intake_range_same_package_and_identical_editions():
+    for order in (('S01E07-E08', 'S01E07'), ('S01E07', 'S01E07-E08')):
+        with episode_range_fixture() as (app, cloud, arrive):
+            arrive('Pack/Demo '+order[0]+' BD 1080p', 'Pack/Demo '+order[1]+' WEB 720p')
+            assert not cloud.requests and len(intake.held(app)) == 2
+    for package in ('', 'Pack/'):
+        with episode_range_fixture() as (app, cloud, arrive):
+            arrive(package+'Demo S01E07-E08 BD 1080p', package+'Demo S01E07-E08 WEB 720p')
+            assert cloud.moves == 2 and not intake.held(app)
+
+
+def test_intake_range_correct_to_disjoint_or_ignore():
+    for ignore in (False, True):
+        with episode_range_fixture() as (app, cloud, arrive):
+            arrive('Demo S01E07-E08 BD 1080p')
+            arrive('Demo S01E07 WEB 720p')
+            row, = intake.held(app)
+            pick = (0, 'ignore', None, []) if ignore else (91, 'episode', 1, [9])
+            args = (app, row['item_id'], *pick, False)
+            preview = intake.correct(*args, actor='admin')
+            assert preview['ok'] and cloud.moves == 1, preview
+            assert intake.correct(*args, actor='admin', confirm=preview['preview_id'])['ok']
+            assert cloud.moves == (1 if ignore else 2) and not intake.held(app)
+
+def test_intake_range_library_without_intake_record():
+    with fixture() as (app, cloud), closing(app.database()) as db:
+        plan = dict(action='episode', media_id=91, root='anime', season=0, episodes=[8, 9],
+                    dest=REL.replace('E07', 'E08-E09 - WEB'))
+        old = Path(DST.replace('E07', 'E07-E08 - BD'))
+        cloud.files[str(old)] = item(str(old))
+        for source in ('cloud', 'work'):
+            if source == 'work':
+                cloud.files.pop(str(old))
+                db.execute("INSERT INTO work(path,size,due,warm) VALUES(?,125,0,0)", (str(old),))
+                local = app.local(old)
+                local.parent.mkdir(parents=True)
+                local.touch()
+            for current in (set(), {str(old)}):
+                try:
+                    intake._versions(app, db, cloud, plan, current)
+                except intake.Hold as err:
+                    assert 'S00E08 重叠' in str(err)
+                else:
+                    raise AssertionError((source, current))
+            same = dict(plan, episodes=[7, 8], dest=REL.replace('E07', 'E07-E08 - WEB'))
+            assert intake._versions(app, db, cloud, same, set()) == [old.name]
+            assert not intake._versions(app, db, cloud, same, {str(old)})
+            assert not intake._versions(app, db, cloud, dict(plan, episodes=[9]), set())
+
+def test_intake_range_recheck_after_existing_episode_removed():
+    for pending in (True, False):
+        with episode_range_fixture() as (app, cloud, arrive):
+            arrive('Demo S01E07 WEB 720p')
+            old, = cloud.files
+            local = app.local(Path(old))
+            local.parent.mkdir(parents=True)
+            local.touch()
+            pair = 'Demo S01E07-E08 BD 1080p'
+            if pending:
+                arrive(pair)
+                row, = intake.held(app)
+                args = (app, row['item_id'], 91, 'episode', 1, [7, 8], False)
+            cloud.files.pop(old)
+            if pending:
+                assert not intake.correct(*args, actor='admin')['ok']
+            local.unlink()
+            if pending:
+                preview = intake.correct(*args, actor='admin')
+                assert preview['ok'], preview
+                assert intake.correct(*args, actor='admin', confirm=preview['preview_id'])['ok']
+            else:
+                arrive(pair)
+            assert cloud.moves == 2 and not intake.held(app)

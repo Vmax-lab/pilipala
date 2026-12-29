@@ -467,34 +467,55 @@ LATE_MOVIE = '这部电影已经有了，另一个版本等你决定'
 
 
 def _versions(app, db, cloud, plan, current):
-    """Exclude earlier moves from this same stable intake pass, not pre-existing editions."""
+    """Only identical episode sets can share a listing as different editions."""
     if plan['action'] not in ('movie', 'episode'):
         return []
     root = _roots(app)[plan['root']]
     dst = root / plan['dest']
     matched = set()
-    earlier = set()
-    for record in db.execute("SELECT dest,plan FROM intake WHERE storage=? AND status='done'", (app.storage,)):
-        old = json.loads(record['plan'])
-        if old.get('media_id') == plan['media_id'] and old['action'] == plan['action'] and (
-                old['action'] == 'movie' or old['season'] == plan['season'] and
-                set(old['episodes']).intersection(plan['episodes'])):
-            earlier.add(Path(record['dest']))
-    for path in earlier:
+    wanted = set(plan.get('episodes') or ())
+    folder = _parents(app, cloud, root, dst)
+
+    def compare(path, episodes=None):
+        if episodes is not None:
+            shared = [n for n in wanted if n in episodes]
+            if not shared:
+                return
+            if len(shared) != len(wanted) or len(shared) != len(episodes):
+                # A retired file can leave both a receipt and a work row behind.
+                if (str(path) not in current and path.parent == dst.parent and path not in folder
+                        and not app.local(path).exists()):
+                    return
+                number = f"S{plan['season']:02d}E{min(shared):02d}"
+                raise Hold(f'和已收下的 {number} 重叠，不能同时上架')
         if str(path) not in current:
             matched.add(path.name)
-    folder = _parents(app, cloud, root, dst)
+
+    recorded = set()
+    for record in db.execute("SELECT dest,plan FROM intake WHERE storage=? AND status='done'", (app.storage,)):
+        old = json.loads(record['plan'])
+        path = Path(record['dest'])
+        recorded.add(path)
+        if old.get('media_id') != plan['media_id'] or old['action'] != plan['action']:
+            continue
+        if old['action'] == 'movie':
+            compare(path)
+        elif old['season'] == plan['season']:
+            compare(path, set(old['episodes']))
+
+    # Use the filename only when no verified plan describes this library file.
     known = {Path(r[0]) for r in db.execute('SELECT path FROM work') if Path(r[0]).parent == dst.parent}
     for path in known | {p for p, obj in folder.items() if obj.type == 'file' and p.suffix.lower() in settings.RMT_MEDIAEXT}:
-        if str(path) in current or path == dst:
+        if path in recorded or path == dst:
             continue
         if plan['action'] == 'movie':
-            matched.add(path.name)
+            compare(path)
             continue
-        number = re.search(r'(?i)S(\d+)E(\d+)(?:-E?(\d+))?', path.stem)
-        if not number or (int(number[1]) == plan['season'] and
-                          any(int(number[2]) <= n <= int(number[3] or number[2]) for n in plan['episodes'])):
+        number = re.search(r'(?i)S(\d+)E(\d+)(?:(?:-E?|E)(\d+))?', path.stem)
+        if not number:
             matched.add(path.name)
+        elif int(number[1]) == plan['season']:
+            compare(path, range(int(number[2]), int(number[3] or number[2]) + 1))
     return sorted(matched)
 
 
