@@ -11,6 +11,7 @@ from urllib.parse import parse_qs, urlsplit
 LIBRARY = 'http://127.0.0.1:5244/d/lab/media/'
 ITEM = 'a' * 32
 PLAY = '/Videos/' + ITEM + '/stream.mkv'
+INFO = '/Items/' + ITEM + '/PlaybackInfo'
 TOKEN = 'PRIVATE_user'
 KEY = 'MediaBrowser Token="' + TOKEN + '"'
 SIGN = 'PRIVATE_redirect'
@@ -30,6 +31,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Content-Length', str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def do_POST(self):
+        self.server.posted = self.rfile.read(int(self.headers.get('Content-Length', 0)))
+        self.do_GET()
 
     def do_GET(self):
         CALLS.append((self.server.server_port, self.path, dict(self.headers)))
@@ -54,11 +59,11 @@ class Handler(BaseHTTPRequestHandler):
         return self.reply(200, {'test': path, 'Path': LIBRARY + 'a', 'other': LIBRARY + 'b'})
 
 
-def fetch(path=PLAY, method='GET', auth=KEY, **extra):
+def fetch(path=PLAY, method='GET', auth=KEY, body=None, **extra):
     c = HTTPConnection('127.0.0.1', 9002, timeout=9)
     try:
         h = {'Authorization': auth} if auth else {}
-        c.request(method, path, headers={**h, **extra})
+        c.request(method, path, body=body, headers={**h, **extra})
         r = c.getresponse()
         return r.status, r.getheader('Location'), r.read()
     finally:
@@ -80,6 +85,7 @@ class Gateway(unittest.TestCase):
         self.jf.status = self.jf.detail = 200
         self.jf.policy = {'EnableMediaPlayback': True, 'IsDisabled': False}
         self.jf.legacy = False
+        self.jf.posted = None
         self.source = {'Id': ITEM, 'Path': LIBRARY + 'tv%20test/%E4%BE%8B.mp4'}
         self.jf.item = {'Id': ITEM, 'MediaSources': [self.source]}
         self.ol.delay, self.ol.status = False, 302
@@ -121,6 +127,7 @@ class Gateway(unittest.TestCase):
         for suffix in ['Download', 'file/', 'DOWNLOAD?ApiKey=' + TOKEN]:
             self.denied(403, '/Items/' + ITEM + '/' + suffix)
         self.denied(404, '/_check/Users/Me')
+        self.denied(404, '/_native' + PLAY)
         self.denied(405, PLAY, method='POST')
         self.assertFalse(CALLS)
 
@@ -190,8 +197,69 @@ class Gateway(unittest.TestCase):
             self.denied(502)
         self.assertFalse(any(c[0] == 5244 for c in CALLS))
 
+    def test_playback_info_hot_get_and_post(self):
+        streams = [{'Type': 'Video', 'Index': 0, 'Codec': 'hevc'}, {'Type': 'Audio', 'Index': 1}]
+        self.source.update(MediaStreams=streams, SupportsTranscoding=True, SupportsDirectPlay=True)
+        second = dict(self.source, Id='second', Path=LIBRARY + 'two.mp4')
+        self.jf.item['MediaSources'].append(second)
+        sessions, elapsed = set(), []
+        for query, method, body, ids in [
+                ('', 'GET', None, [ITEM, 'second']),
+                ('?MediaSourceId=SECOND', 'GET', None, ['second']),
+                ('?mediaSourceId=second', 'POST', '{"MediaSourceId":"other"}', ['second']),
+                ('', 'POST', '{"mediaSourceId":"second"}', ['second']),
+                ('', 'POST', None, [ITEM, 'second'])]:
+            start = time.monotonic()
+            status, _, raw = fetch(INFO + query, method, body=body, **{'Content-Type': 'application/json'})
+            elapsed.append(1000 * (time.monotonic() - start))
+            self.assertEqual(status, 200)
+            self.assertNotIn(LIBRARY.encode(), raw)
+            data = json.loads(raw)
+            self.assertRegex(data['PlaySessionId'], r'^[0-9a-f]{32}$')
+            sessions.add(data['PlaySessionId'])
+            self.assertEqual([s['Id'] for s in data['MediaSources']], ids)
+            for source in data['MediaSources']:
+                self.assertEqual(source['MediaStreams'], streams)
+                self.assertTrue(source['SupportsDirectPlay'])
+                self.assertFalse(source['SupportsTranscoding'])
+        print(f'PlaybackInfo hot, n=5, median={median(elapsed):.2f} ms, peak={max(elapsed):.2f} ms')
+        self.assertEqual(len(sessions), 5)
+        self.assertEqual([u.split('?')[0] for _, u, _ in CALLS], ['/Users/Me', '/Items/' + ITEM] * 5)
+
+    def test_playback_info_rechecks_and_rejects_foreign_source(self):
+        self.source['MediaStreams'] = [{'Type': 'Video'}]
+        self.denied(401, INFO, auth=None)
+        self.jf.policy['EnableMediaPlayback'] = False
+        self.denied(403, INFO, 'POST')
+        self.jf.policy['EnableMediaPlayback'] = True
+        self.jf.detail = 404
+        self.denied(404, INFO)
+        self.jf.detail = 200
+        self.denied(400, INFO + '?MediaSourceId=a&MediaSourceId=b')
+        self.denied(400, INFO, 'POST', body='{')
+        self.denied(403, INFO, 'POST', body='{"UserId":"other"}')
+        self.assertEqual(json.loads(fetch(INFO + '?MediaSourceId=other')[2]),
+                         {'MediaSources': [], 'ErrorCode': 'NoCompatibleStream'})
+        self.assertFalse(any('/PlaybackInfo' in url or port == 5244 for port, url, _ in CALLS))
+
+    def test_playback_info_cold_uses_original_method_query_and_body(self):
+        self.jf.item['MediaSources'].append(dict(self.source, Id='b', MediaStreams=[{'Type': 'Video'}]))
+        for method in ['GET', 'POST']:
+            self.source['MediaStreams'] = [{'Type': 'Audio'}]
+            query = '?ApiKey=' + TOKEN + '&MediaSourceId=' + ITEM
+            payload = json.dumps({'DeviceProfile': {'Name': 'x' * 20000}}) if method == 'POST' else None
+            status, _, raw = fetch(INFO + query, method, auth=None, body=payload,
+                                   **{'Content-Type': 'application/json'})
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(raw)['test'], INFO)
+            self.assertNotIn(LIBRARY.encode(), raw)
+            self.assertEqual(CALLS[-1][1], INFO + query)
+            if payload:
+                self.assertEqual(self.jf.posted, payload.encode())
+        self.assertEqual(sum('/PlaybackInfo' in url for _, url, _ in CALLS), 2)
+
     def test_no_internal_prefix_and_no_playback_probe(self):
-        for path in ['/Items/' + ITEM, '/Items/' + ITEM + '/PlaybackInfo', '/web/index.html',
+        for path in ['/Items/' + ITEM, '/web/index.html',
                      '/Videos/' + ITEM + '/b/Subtitles/1/Stream.srt', '/Items/a/Images/Primary']:
             status, _, body = fetch(path, **{'User-Agent': 'Infuse-Direct/2'})
             self.assertEqual(status, 200)
@@ -200,7 +268,7 @@ class Gateway(unittest.TestCase):
             self.assertEqual(CALLS[-1][2]['User-Agent'], 'Infuse/2')
         self.assertEqual(fetch('/socket', Upgrade='websocket', Connection='upgrade')[0], 101)
         self.assertEqual(CALLS[-1][2]['Upgrade'], 'websocket')
-        self.assertEqual(len(CALLS), 6)
+        self.assertEqual(len(CALLS), 5)
 
 
 if __name__ == '__main__':

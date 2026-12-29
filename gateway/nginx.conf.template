@@ -54,6 +54,15 @@ http {
             sub_filter_types application/json;
             sub_filter_once off;
             sub_filter $library '/';
+            location ~* ^/Items/[^/]+/PlaybackInfo/?$ {
+                client_body_buffer_size 1m;
+                add_header Cache-Control "private, no-store" always;
+                js_content play.info;
+            }
+            location ^~ /_native/ {
+                internal;
+                proxy_pass http://127.0.0.1:8097/;
+            }
         }
     }
 }

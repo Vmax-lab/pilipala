@@ -21,25 +21,57 @@ function link(value, from, to) {
     return 'https://' + to + m[2];
 }
 
-async function redirect(r) {
-    if (r.method !== 'GET' && r.method !== 'HEAD') return r.return(405);
+function nativeInfo(r) {
+    return r.internalRedirect('/_native' + r.uri + (r.variables.args ? '?' + r.variables.args : ''));
+}
+
+function field(data, name) {
+    const keys = Object.keys(data).filter(k => k.toLowerCase() === name);
+    if (keys.length > 1) return false;
+    return keys.length ? data[keys[0]] : null;
+}
+
+function info(r) {
+    if (r.method !== 'GET' && r.method !== 'POST') return nativeInfo(r);
+    return redirect(r, true);
+}
+
+async function redirect(r, playback) {
+    if (!playback && r.method !== 'GET' && r.method !== 'HEAD') return r.return(405);
     const id = r.uri.split('/')[2];
     if (!/^[a-f0-9-]+$/i.test(id)) return r.return(400);
     try {
         const query = r.variables.args || '';
         const me = await r.subrequest('/_check/Users/Me', query);
         if (me.status !== 200) return r.return(me.status >= 400 ? me.status : 502);
-        const policy = JSON.parse(me.responseText).Policy;
+        const user = JSON.parse(me.responseText);
+        const policy = user.Policy;
         if (!policy || policy.IsDisabled || policy.EnableMediaPlayback !== true) return r.return(403);
         const detail = await r.subrequest('/_check/Items/' + id, query);
         if (detail.status !== 200) return r.return(detail.status >= 400 ? detail.status : 502);
         const item = JSON.parse(detail.responseText);
         if (item.Id !== id.replace(/-/g, '').toLowerCase() || item.PlayAccess === 'None') return r.return(403);
-        const keys = Object.keys(r.args).filter(k => k.toLowerCase() === 'mediasourceid');
-        const wanted = keys.length ? r.args[keys[0]] : null;
-        if (keys.length > 1 || (keys.length && (typeof wanted !== 'string' || !wanted))) return r.return(400);
+        let body = {};
+        if (playback && r.method === 'POST' && r.requestText) {
+            try { body = JSON.parse(r.requestText); } catch (_) { return r.return(400); }
+            if (!body || Array.isArray(body) || typeof body !== 'object') return r.return(400);
+            const uid = field(body, 'userid');
+            if (uid != null && String(uid).replace(/-/g, '').toLowerCase() !== user.Id) return r.return(403);
+        }
+        const key = field(r.args, 'mediasourceid');
+        const wanted = key == null ? field(body, 'mediasourceid') : key;
+        if (wanted != null && (typeof wanted !== 'string' || (!playback && !wanted.trim()))) return r.return(400);
         const sources = item.MediaSources || [];
-        const selected = wanted ? sources.filter(s => s.Id === wanted) : sources;
+        const selected = wanted && wanted.trim() ? sources.filter(s => s.Id.toLowerCase() === wanted.toLowerCase()) : sources;
+        if (playback) {
+            r.headersOut['Content-Type'] = 'application/json';
+            if (!selected.length && sources.length)
+                return r.return(200, '{"MediaSources":[],"ErrorCode":"NoCompatibleStream"}');
+            if (!selected.some(s => (s.MediaStreams || []).some(m => m.Type === 'Video')))
+                return nativeInfo(r);
+            selected.forEach(s => { s.SupportsTranscoding = false; });
+            return r.return(200, JSON.stringify({MediaSources: selected, PlaySessionId: r.variables.request_id}));
+        }
         if (selected.length !== 1) return r.return(404);
         const url = selected[0].Path;
         if (!url || !allowed(url, r.variables.library)) return r.return(502);
@@ -53,4 +85,4 @@ async function redirect(r) {
     r.return(502);
 }
 
-export default {redirect};
+export default {redirect, info};
