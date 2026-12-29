@@ -13,10 +13,13 @@ tar -cf - deploy/compose.yaml deploy/media.env.example |
         compose version
         compose config --images | sort >actual
         printf "%s\n" jellyfin/jellyfin:12.4 jxxghp/moviepilot-v3:3.4.0 nginx:1.31.11-alpine openlistteam/openlist:v4.2.2 | cmp - actual
+        export OPENLIST_DATA=/test/imported/data
+        compose config | grep -q "source: /test/imported/data"
         export JELLYFIN_VERSION=12.4.1
         compose config --images | grep -qx jellyfin/jellyfin:12.4.1
     '
 tar -cf - deploy/compose.yaml deploy/media.env.example deploy/media-upgrade.sh \
+    deploy/setup.py deploy/setup.json.example deploy/plugin.json.example tests/test_setup.py \
     gateway/probe.sh gateway/probe_playback.py plugin tests/upgrade-busybox.sh |
     docker run --rm --network none --tmpfs /test:exec -w /test -i --entrypoint sh "$python" \
-        -ec 'tar xf -; sh tests/upgrade-busybox.sh'
+        -ec 'tar xf -; python -ISB tests/test_setup.py -v; sh tests/upgrade-busybox.sh'

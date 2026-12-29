@@ -7,7 +7,9 @@ COMPOSE='docker compose'
 PILIPALA_DIR=${PILIPALA_DIR:-/etc/pilipala}
 export PILIPALA_DIR
 cfg=$PILIPALA_DIR/media.env
-secret() { [ -f "$1" ] && [ ! -L "$1" ] && [ "$(stat -c '%a:%u' "$1")" = 600:0 ]; }
+# No stat on this host. Read only mode and numeric owner of a fixed private file.
+# shellcheck disable=SC2012
+secret() { [ -f "$1" ] && [ ! -L "$1" ] && LC_ALL=C ls -nd "$1" | awk '$1=="-rw-------" && $3=="0" {ok=1} END {exit !(ok && NR==1)}'; }
 fail() { echo "$1" >&2; exit 1; }
 if ! secret "$cfg" || ! secret "$PILIPALA_DIR/media-alert.url"; then fail '请检查私有配置权限。'; fi
 set -a
@@ -161,6 +163,11 @@ matches_image || fail '原镜像标签已变化。'
 [ "$OPENLIST_ORIGIN" = http://127.0.0.1:5244 ] || fail '请核对本机 OpenList 端口。'
 [ -d "$MEDIA_ROOT" ] && [ "$(cd "$MEDIA_ROOT" && pwd -P)" = "$MEDIA_ROOT" ] || fail '请检查数据根目录。'
 live=$MEDIA_ROOT/$service
+if [ "$service" = openlist ]; then
+    live=${OPENLIST_DATA:-$live}
+    case "$MEDIA_ROOT/" in "$live/"*|//*) fail 'OpenList 数据目录不能包含备份目录。' ;; esac
+    [ "$live" != / ] && [ "$(df -Pk "$live" | awk 'END {print $1}')" = "$(df -Pk "$MEDIA_ROOT" | awk 'END {print $1}')" ] || fail 'OpenList 数据和备份须同盘。'
+fi
 if [ "$service" = nginx ]; then live=$(cd ../gateway && pwd -P); fi
 [ -d "$live" ] && [ "$(cd "$live" && pwd -P)" = "$live" ] || fail '备份路径必须是独立的实际目录。'
 mounted=$(docker inspect -f "{{range .Mounts}}{{if eq .Destination \"$mount\"}}{{.Source}}{{end}}{{end}}" "$original")

@@ -7,7 +7,11 @@ services:
     ports:
       - "127.0.0.1:5244:5244"
     volumes:
-      - ${MEDIA_ROOT:?}/openlist:/opt/openlist/data
+      - type: bind
+        source: ${OPENLIST_DATA:-${MEDIA_ROOT:?}/openlist}
+        target: /opt/openlist/data
+        bind:
+          create_host_path: false
 
   jellyfin:
     image: jellyfin/jellyfin:${JELLYFIN_VERSION:?}

@@ -110,6 +110,7 @@ case "$op" in
             *Mounts*)
                 if [ "$fault" = mount ]; then echo wrong
                 elif [ "$unit" = nginx ]; then echo "$BASE/gateway"
+                elif [ "$unit" = openlist ]; then echo "${OPENLIST_DATA:-$f/$unit}"
                 else echo "$f/$unit"; fi ;;
             *Image*)
                 if [ "$fault" = drift ]; then echo stale; else echo "id:$ref"; fi ;;
@@ -120,7 +121,8 @@ case "$op" in
         log "up $ref"; echo "$ref" >"$f/version"
         case "$ref" in
             *:"$wanted")
-                if [ "$unit" != nginx ]; then echo changed >"$f/$unit/db"; fi
+                if [ "$unit" = openlist ]; then echo changed >"${OPENLIST_DATA:-$f/$unit}/db"
+                elif [ "$unit" != nginx ]; then echo changed >"$f/$unit/db"; fi
                 case "$fault" in
                     start|restore) exit 1 ;;
                     term) kill -TERM "$PPID" ;;
@@ -132,7 +134,7 @@ case "$op" in
 esac
 STUB
 chmod +x bin/mock
-for tool in docker netstat curl sleep cp; do ln -s mock bin/"$tool"; done
+for tool in docker netstat curl sleep cp stat; do ln -s mock bin/"$tool"; done
 
 setup() {
     export target="$1" wanted="$2" fault="$3"
@@ -221,4 +223,13 @@ run check
 test "$rc" != 0
 grep -q 未知 out
 test "$(cat operations)" = notice
+
+setup openlist v4.3.0 playback
+mkdir -p imported
+mv data/openlist imported/data
+echo "OPENLIST_DATA=$BASE/imported/data" >>priv/media.env
+fails
+grep -qx original imported/data/db
+grep -qx changed data/backup-*/failed/db
+test ! -e data/openlist
 echo "BusyBox checks passed"

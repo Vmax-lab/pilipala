@@ -6,7 +6,7 @@ image=jxxghp/moviepilot-v3:3.4.0@sha256:73aaaf5a05c18f1748fe1742662a7ed646f0eeef
 data=$(docker volume create)
 trap 'docker volume rm "$data" >/dev/null' EXIT
 trap 'exit 1' INT TERM
-COPYFILE_DISABLE=1 tar -cf - plugin tests/v3/pilipala |
+COPYFILE_DISABLE=1 tar -cf - plugin deploy/setup.py tests/v3/pilipala |
     docker run --rm -i --network none -v "$data:/snapshot" --entrypoint tar "$image" -xf - -C /snapshot
 docker run --rm -i --network none --tmpfs /config -e CONFIG_DIR=/config \
     -e PLUGIN_LOCAL_REPO_PATHS=/snapshot/plugin -e AUTO_UPDATE_RESOURCE=false -e MOVIEPILOT_AUTO_UPDATE=false \

@@ -19,7 +19,7 @@ flowchart LR
 
 ## 安装和升级
 
-按[部署手册](deploy/README.md)准备私有配置、持久目录和访问限制。用[官方镜像清单](deploy/compose.yaml)启动 OpenList、Jellyfin、nginx、MoviePilot v3。身份同步和 LDAP 由外部维护。只需要临时单独试网关时，再用下一节的方法，勿同时启动两套。
+按[部署手册](deploy/README.md)准备私有配置、持久目录和访问限制。用[官方镜像清单](deploy/compose.yaml)启动 OpenList、Jellyfin、nginx、MoviePilot v3。按[初始化和续做](deploy/README.md#初始化或续做)完成账号、目录、插件和首扫。身份同步和 LDAP 由外部维护。只需要临时单独试网关时，再用下一节的方法，勿同时启动两套。
 
 Jellyfin 和 MoviePilot 各自默认限用 2 GiB 内存，进程和线程合计最多 512 个，可在 [`media.env`](deploy/media.env.example) 中分别调整这两项上限。
 

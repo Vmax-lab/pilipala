@@ -3,6 +3,8 @@
 set -eu
 export PILIPALA_DIR=/tmp/config PATH="/tmp:$PATH"
 mkdir "$PILIPALA_DIR"
+printf '#!/bin/sh\nexit 127\n' >/tmp/stat
+chmod +x /tmp/stat
 cd "$PILIPALA_DIR"
 cat >media.env <<'ENV'
 OPENLIST_CONTAINER=list-test
@@ -31,6 +33,7 @@ chmod 700 /tmp/docker
 chmod 644 media-alert.url
 if sh /tmpl/probe.sh; then exit 2; fi
 chmod 600 media-alert.url
+# shellcheck disable=SC2094
 (flock 8; sh /tmpl/probe.sh; :) 8</tmpl/probe.sh
 test ! -e /tmp/ticks
 sh /tmpl/probe.sh

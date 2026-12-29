@@ -8,7 +8,7 @@
 2. 在 MoviePilot 添加这个 OpenList 存储，使用专用用户名和密码。把[入库配置示例](../deploy/plugin.json.example)放到仓库外的 `/etc/pilipala/pilipala.json`，只供 MoviePilot 进程读，权限 0600。填入该实例的确切存储 ID、相对账号根的绝对路径，以及仅供入库的独立 Jellyfin API 密钥。不要填存储显示名。两类库必须为同级的不同目录，来件目录与两者互不嵌套。Jellyfin 密钥具管理能力，勿发给客户端。
 3. 将本目录只读挂到 MoviePilot 的 `/opt/pilipala`，设置 `PLUGIN_LOCAL_REPO_PATHS=/opt/pilipala`。入库配置只读挂到 `/run/secrets/pilipala.json`。持久化 `/config`。把新本地目录在两端都挂为 `/library`，MoviePilot 可写，Jellyfin 只读。使用支持同目录硬链接的本地文件系统。只允许 MoviePilot 的这一份实例写入。Jellyfin 直接读本地目录，不用路径替换。按示例为电影和剧集分别建库，路径为 `/library/Movies`、`/library/Shows`。
 4. 两容器使用与网关相同的回环网络。MoviePilot 继承网关的 `STRM_PREFIX`、`CDN_FROM` 和 `CDN_TO`。前缀指向两类库的共同父目录在下载入口的实际路径。例中存储账号的根是下载入口下的 `lab` 时填 `http://127.0.0.1:9003/d/lab/media/`。下载前缀和账号视图必须在试装时核对。不要把入库目录开放给播放器。
-5. 目录管理选择同一存储实例、目录监控、移动、重命名、同名永不覆盖。只监控来件树，不监控片库。电影每部单独目录，剧集每部单独目录，分季时用 `Season 01` 这样的层级并保留集号。**关掉该目录自动刮削和媒体服务器自动刷新**，不要再启用旧插件、另一个 STRM 生成器或自动清理。MoviePilot 刮削策略仅开电影 NFO 与海报、电视剧 NFO 与海报、分集 NFO，可加分集缩略图，保留已有内容。采用 `poster.jpg` 或同名 `-poster.jpg`。不要把同一部库注册给其他自动刷新任务。
+5. 目录管理选择同一存储实例、目录监控、移动、重命名、同名永不覆盖。只监控来件树，不监控片库。两条规则共用同一个来件目录，v3 提示「监控配置重复，忽略后一条」表示只创建一份监控。保持首条不限媒体类型，识别后电视剧精确匹配剧集规则，其余影片走电影规则。电影每部单独目录，剧集每部单独目录，分季时用 `Season 01` 这样的层级并保留集号。**关掉该目录自动刮削和媒体服务器自动刷新**，不要再启用旧插件、另一个 STRM 生成器或自动清理。MoviePilot 刮削策略仅开电影 NFO 与海报、电视剧 NFO 与海报、分集 NFO，可加分集缩略图，保留已有内容。采用 `poster.jpg` 或同名 `-poster.jpg`。不要把同一部库注册给其他自动刷新任务。
 6. 在整理屏蔽词中单独加入下列一行。它同时拦截单独到达及主视频旁挂的字幕。保留原有的其他过滤规则。
 
 ```text
@@ -23,7 +23,7 @@
 - [目录快照](https://github.com/jxxghp/MoviePilot/blob/v3.4.0/app/monitor/poller.py#L139)建立后，[间隔](https://github.com/jxxghp/MoviePilot/blob/v3.4.0/app/monitor/snapshot.py#L224)按文件数变化，少于 100 个为 5 分钟。建议文件上传完成后再移入来件目录。插件在成功事件入账至少 60 秒后检查目标。每分钟检查本地待办。空闲时不读云盘。
 - 先按父目录到子目录刷新并核实名字、类型、非零大小及上报的大小。看不到目标时检查 MoviePilot 系统消息里的期望名和实际文件名。原版可能在[改名失败后继续移动，或先构造目标记录](https://github.com/jxxghp/MoviePilot/blob/v3.4.0/app/modules/filemanager/storages/alist.py#L1050)。若出现冲突，先检查原名、改名后的源目录及目标，勿反复点移动。成功移动后清空目录被拒属预期，宿主[只记日志](https://github.com/jxxghp/MoviePilot/blob/v3.4.0/app/chain/transfer/settlement.py#L765)。
 - 核实目标并写好 STRM 后立即通知 Jellyfin 上架并排入预读，不等图文。刮削未完成时保留待办，补齐后再发送一次 Modified，不重复预读。目标或元数据未就绪时，分别在 5 分钟、30 分钟后复查，此后留到对账。列目录失败、下载拒绝、限流和网络异常暂停本批 30 分钟，重启后仍有效。该约束适用于本插件，v3 原生轮询与刮削器内部请求仍由宿主管理。插件数据目录中的 `library.sqlite` 保存待办、字幕指纹、预读和退避状态。不要把它当作宿主数据库手工修改。
-- 宿主时区每日 03:20 对账，或手动运行同一个定时任务。仅首次对账把未收到完成事件的既有文件视为存量，避免集中预读。此后发现漏事件的新片也预读。发布后等下一轮按本地完整路径匹配 Jellyfin 记录，平时只查最新 100 项，索引迟到者留给对账。已有视频流就跳过，缺流才直接向 Jellyfin 请求一次 PlaybackInfo。失败或中断等下次对账，先检查有无已保存的流。更新只发给 [Library/Media/Updated](https://github.com/jellyfin/jellyfin/blob/v12.4/Jellyfin.Api/Controllers/LibraryController.cs#L648)，不启动整库刷新。
+- 宿主时区每日 03:20 对账，或手动运行同一个定时任务。仅首次对账把未收到完成事件的既有文件视为存量，避免集中预读。此后发现漏事件的新片也预读。发布后等下一轮按本地完整路径匹配 Jellyfin 记录，平时只查最新 100 项，索引未到时每分钟再查，STRM 生成超过 15 分钟仍未入索引才留给对账。已有视频流就跳过，缺流才直接向 Jellyfin 请求一次 PlaybackInfo。云盘每个账号每秒只允许取一次下载链接，并发排队超过网关 8 秒会收到 504。插件在同一把进程锁内逐片预读，每次请求前至少等一秒。第一次读失败或中断，半小时后先复查视频流，仍缺才补读一次。再次失败留到下次对账，重启不清除等待记录。更新只发给 [Library/Media/Updated](https://github.com/jellyfin/jellyfin/blob/v12.4/Jellyfin.Api/Controllers/LibraryController.cs#L648)，不启动整库刷新。
 - 字幕只取 OpenList 给出的两个已配置 HTTPS 域名，最多 8 MiB，不跟跳转，不转发存储令牌。取不到时核对真实下载域名，勿放宽成任意域名。文件名含控制字符、问号、井号、反斜线或有歧义的二次转义路径不入库。保留原件，交由维护者核实。
 
 ## 旧功能去向
@@ -41,6 +41,8 @@
 | 旧媒体服务器刷新、登录和播放检查 | 由 Jellyfin 单项通知、新片预读、网关与独立播放抽查接手。独立注册和旧服务器写入不进本插件。 |
 
 ## 升级时核对
+
+插件声明 `supports_storage_instances = True`，[事件投递](https://github.com/jxxghp/MoviePilot/blob/v3.4.0/app/application/plugin/storage.py#L78)保留存储实例 ID。只处理指定实例的来件与落点。升级时用两个同类型的编号存储跑通原版事件分派器，确认只有指定实例会进入待办。
 
 优先使用 `app.sdk` 的插件基类、事件、配置、日志、解析与只读历史查询。以下为 3.4.0 一并发布的类或方法，未承诺跨大版本稳定，升级必须复验。
 

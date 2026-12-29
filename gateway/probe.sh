@@ -7,6 +7,7 @@ exec 9<probe.sh
 flock -n 9 || exit 0
 
 dir=${PILIPALA_DIR:-/etc/pilipala}
+# shellcheck disable=SC1091
 . "$dir/media.env"
 OPENLIST_DNS=unknown
 if lookup=$(docker exec "$OPENLIST_CONTAINER" nslookup "$DNS_CHECK_HOST" 2>&1); then
@@ -15,7 +16,8 @@ elif printf '%s' "$lookup" | grep -qiE 'no servers could be reached|connection t
     OPENLIST_DNS=timeout
 fi
 file=$dir/media-alert.url
-[ -f "$file" ] && [ ! -L "$file" ] && [ "$(stat -c '%a:%u' "$file")" = 600:0 ] || exit 1
+# shellcheck disable=SC2012
+[ -f "$file" ] && [ ! -L "$file" ] && LC_ALL=C ls -nd "$file" | awk '$1=="-rw-------" && $3=="0" {ok=1} END {exit !(ok && NR==1)}' || exit 1
 IFS= read -r MEDIA_ALERT_URL <"$file" || [ -n "$MEDIA_ALERT_URL" ]
 case "$MEDIA_ALERT_URL" in https://*) ;; *) exit 1 ;; esac
 export MEDIA_ALERT_URL OPENLIST_DNS CDN_TO

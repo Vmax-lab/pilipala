@@ -8,7 +8,7 @@ from collections import defaultdict
 from contextlib import closing
 from http.client import HTTPConnection
 from pathlib import Path
-from time import time
+from time import sleep, time
 from urllib.parse import quote
 
 from apscheduler.triggers.cron import CronTrigger
@@ -64,9 +64,10 @@ class Pilipala(_PluginBase):
     plugin_name = '本地直放库'
     plugin_desc = '核对整理落点，在本地生成 STRM、字幕和图文，通知 Jellyfin 并预读新片。'
     plugin_icon = 'scraper.svg'
-    plugin_version = '1.1.0'
+    plugin_version = '1.1.1'
     plugin_author = 'pilipala'
     plugin_config_prefix = 'pilipala_'
+    supports_storage_instances = True
     auth_level = 1
     enabled = False
 
@@ -92,6 +93,8 @@ class Pilipala(_PluginBase):
                 CREATE TABLE IF NOT EXISTS control(id INTEGER PRIMARY KEY, scan INTEGER, retry INTEGER, established INTEGER);
                 INSERT OR IGNORE INTO control VALUES(1,0,0,0);
             """)
+            if 'warm_after' not in {r[1] for r in db.execute('PRAGMA table_info(work)')}:
+                db.execute('ALTER TABLE work ADD COLUMN warm_after REAL')
         self.enabled = True
 
     def database(self):
@@ -248,10 +251,11 @@ class Pilipala(_PluginBase):
 
     def warm(self, db, full):
         # Indexing is asynchronous. Never repeat an uncertain read in the same pass.
-        rows = db.execute('SELECT path FROM work WHERE signature IS NOT NULL AND warm=1').fetchall()
+        rows = db.execute("""SELECT path,warm_after FROM work WHERE signature IS NOT NULL AND warm=1
+                             AND (warm_after IS NULL OR warm_after<=?)""", (time(),)).fetchall()
         if not rows:
             return
-        pending = {str(self.local(Path(row[0]))): row[0] for row in rows}
+        pending = {str(self.local(Path(r['path']))): r for r in rows}
         start = 0
         while pending:
             page = self.jelly('/Items?Recursive=true&IncludeItemTypes=Movie,Episode&Fields=Path,MediaStreams'
@@ -260,19 +264,30 @@ class Pilipala(_PluginBase):
             for item in page['Items']:
                 if not self.enabled:
                     raise InterruptedError
-                path = pending.pop(item.get('Path'), None)
-                if not path:
+                job = pending.pop(item.get('Path'), None)
+                if not job:
                     continue
-                db.execute('UPDATE work SET warm=2 WHERE path=?', (path,))
+                path = job['path']
                 if not any(t['Type'] == 'Video' for t in item.get('MediaStreams', [])):
+                    # Hold run.lock through the gap, even for a fast reply or a new process.
+                    sleep(1)
+                    if not self.enabled:
+                        raise InterruptedError
+                    if job['warm_after'] is None:
+                        db.execute('UPDATE work SET warm_after=? WHERE path=?', (time() + 1800, path))
+                    else:
+                        db.execute('UPDATE work SET warm=2, warm_after=NULL WHERE path=?', (path,))
                     result = self.jelly('/Items/' + item['Id'] + '/PlaybackInfo')
                     if not any(t['Type'] == 'Video' for src in result['MediaSources'] for t in src['MediaStreams']):
                         continue
-                db.execute('UPDATE work SET warm=0 WHERE path=?', (path,))
+                db.execute('UPDATE work SET warm=0, warm_after=NULL WHERE path=?', (path,))
             start += len(page['Items'])
             if not full or not page['Items'] or start >= page['TotalRecordCount']:
                 break
-        db.executemany('UPDATE work SET warm=2 WHERE path=?', [(p,) for p in pending.values()])
+        # Jellyfin defers file events. Give the index fifteen minutes to catch up.
+        db.executemany('UPDATE work SET warm=2 WHERE path=?',
+                       [(r['path'],) for local, r in pending.items()
+                        if not Path(local).is_file() or time() - Path(local).stat().st_mtime > 900])
 
     def tick(self):
         if not self.enabled:

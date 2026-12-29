@@ -196,7 +196,8 @@ def trial():
         with patch.dict(os.environ, STRM_PREFIX=PREFIX), patch.object(plugin, 'CONFIG', root / 'settings.json'), \
              patch.object(plugin, 'LIBRARY', root / 'library'):
             t = Trial(root, remote)
-            with patch.object(plugin, 'time', lambda: t.now), patch.object(files, 'ScrapingChain', lambda: t), \
+            with patch.object(plugin, 'time', lambda: t.now), patch.object(plugin, 'sleep', create=True), \
+                 patch.object(files, 'ScrapingChain', lambda: t), \
                  patch.object(plugin, 'list_transfer_history', lambda *a: QueryPage(items=t.history, total=len(t.history))), \
                  patch.object(files, 'fetch_small', lambda cloud, f: t.subs[Path(f.path)]), \
                  patch.object(plugin, 'MediaChain') as lookup:
@@ -356,29 +357,119 @@ def test_empty_library_import_does_not_probe_back_catalog_but_lost_event_recover
         assert len(t.reads) == 1
 
 
-def test_not_indexed_failure_and_retry_only_during_next_reconciliation():
+def test_numbered_storage_event_through_stock_dispatcher():
+    from threading import Lock
+    from app.application.plugin.storage import storage_event_scope
+    from app.runtime.event.binding import EventBindingResolver
+    from app.runtime.event.dispatch import EventDispatcher
+    from app.runtime.extensions.plugin.manager import PluginManager
+    from app.schemas.system import StorageConf
+
+    stores = [StorageConf(id=f'storage-{n}', type='alist') for n in (1, 2)]
+    with trial() as t, patch.object(StorageHelper, 'get_storagies', return_value=stores):
+        t.app.storage = 'storage-2'
+        manager = object.__new__(PluginManager)
+        manager._plugins = {'Pilipala': Pilipala}
+        manager._running_plugins = {'Pilipala': t.app}
+        manager._plugin_runtime = SimpleNamespace(event_scope=storage_event_scope)
+        binding = EventBindingResolver(lock=Lock(), resolvers=lambda: {'plugins': manager.resolve_event_handler_instance})
+        dispatch = EventDispatcher(registry=Mock(), binding_resolver=binding, event_factory=Event,
+                                   error_handler=Mock(), async_handle_sink=Mock(), sync_handle_sink=Mock())
+        for storage in ('storage-1', 'storage-2'):
+            source, dest = item(SRC), item(MOVIE)
+            source.storage = dest.storage = storage
+            info = TransferInfo(fileitem=source, target_item=dest, transfer_type='move', success=True)
+            event = Event(EventType.TransferComplete, {'fileitem': source, 'transferinfo': info})
+            dispatch.invoke_sync_strict(Pilipala.transferred, event)
+            assert bool(t.row()) == (storage == 'storage-2')
+            assert event.event_data['fileitem'].storage == storage
+
+
+def test_first_missing_index_waits_for_jellyfin_and_survives_restart():
     with trial() as t:
         t.remote.files[Path(MOVIE)] = 42
         t.not_indexed = True
         t.send()
         t.advance()
+        os.utime(t.local(), (t.now, t.now))
+        t.advance(60)
+        assert t.row()['warm'] == 1 and not t.reads
+        t.restart()
+        t.not_indexed = False
+        t.advance(60)
+        assert t.row()['warm'] == 0 and len(t.reads) == 1
+        assert len(t.updates) == 1
+
+
+def test_missing_index_waits_fifteen_minutes_before_daily_reconciliation():
+    with trial() as t:
+        t.remote.files[Path(MOVIE)] = 42
+        t.not_indexed = True
+        t.send()
         t.advance()
+        os.utime(t.local(), (t.now, t.now))
+        t.advance(900)
+        assert t.row()['warm'] == 1
+        t.advance(1)
+        assert t.row()['warm'] == 2
         t.not_indexed = False
         t.advance()
         assert not t.reads
-        t.reject_probe = True
         t.app.reconcile()
+        assert len(t.reads) == 1
+
+
+def test_failed_read_retries_after_half_hour_without_full_scan():
+    with trial() as t:
+        t.remote.files[Path(MOVIE)] = 42
+        t.send()
+        t.advance()
+        t.reject_probe = True
+        t.advance()
         assert len(t.reads) == 1
         t.restart()
         t.reject_probe = False
-        t.advance(1801)
-        t.advance()
+        t.advance(1799)
         assert len(t.reads) == 1
-        t.app.reconcile()
-        t.restart()
-        t.advance()
+        t.advance(1)
         assert len(t.reads) == 2 and t.row()['warm'] == 0
         assert len(t.updates) == 1
+
+
+def test_warm_is_serial_and_fast_responses_stay_one_second_apart():
+    with trial() as t:
+        for path in (MOVIE, SHOW):
+            t.remote.files[Path(path)] = 42
+            t.send(path)
+        t.advance()
+        starts = []
+        def clock(path, body=None):
+            if path.endswith('/PlaybackInfo'):
+                starts.append(t.now)
+            return t.jelly(path, body)
+        t.app.jelly = clock
+        plugin.sleep.side_effect = lambda delay: setattr(t, 'now', t.now + delay)
+        t.advance()
+        assert len(starts) == 2 and starts[1] - starts[0] >= 1
+
+
+def test_only_one_delayed_retry_even_for_an_empty_probe_result():
+    with trial() as t:
+        t.remote.files[Path(MOVIE)] = 42
+        t.send()
+        t.advance()
+        def empty(path, body=None):
+            response = t.jelly(path, body)
+            return {'MediaSources': []} if path.endswith('/PlaybackInfo') else response
+        t.app.jelly = empty
+        t.advance()
+        t.advance(1799)
+        assert len(t.reads) == 1
+        t.advance(1)
+        assert len(t.reads) == 2
+        t.restart()
+        t.advance(3600)
+        assert len(t.reads) == 2
 
 
 def test_lost_success_response_does_not_repeat_completed_probe():
@@ -391,7 +482,6 @@ def test_lost_success_response_does_not_repeat_completed_probe():
         t.restart()
         t.index[str(t.local())]['MediaStreams'] = [{'Type': 'Video'}]
         t.advance(1801)
-        t.app.reconcile()
         assert len(t.reads) == 1 and t.row()['warm'] == 0
 
 

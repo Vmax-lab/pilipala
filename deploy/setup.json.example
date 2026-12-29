@@ -1,0 +1,31 @@
+{
+  "moviepilot": {
+    "username": "library-admin",
+    "password": "REPLACE_ME",
+    "api_key": "REPLACE_ME"
+  },
+  "jellyfin": {
+    "username": "library-admin",
+    "password": "REPLACE_ME",
+    "probe_id": ""
+  },
+  "ldap": {
+    "LdapServer": "127.0.0.1",
+    "LdapPort": 1389,
+    "UseSsl": false,
+    "UseStartTls": false,
+    "LdapBindUser": "cn=reader,dc=example,dc=invalid",
+    "LdapBindPassword": "REPLACE_ME",
+    "LdapBaseDn": "ou=people,dc=example,dc=invalid",
+    "LdapSearchFilter": "(memberOf=cn=media,ou=groups,dc=example,dc=invalid)",
+    "LdapSearchAttributes": "uid",
+    "LdapUsernameAttribute": "uid",
+    "LdapUidAttribute": "uid"
+  },
+  "openlist": {
+    "admin_token": "REPLACE_ME",
+    "username": "intake",
+    "password": "REPLACE_ME",
+    "base_path": "/library"
+  }
+}
