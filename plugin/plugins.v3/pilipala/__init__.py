@@ -223,6 +223,10 @@ class Pilipala(_PluginBase):
             raise FileExistsError
         local.parent.mkdir(parents=True, exist_ok=True)
         create(local, (self.prefix + quote(str(path.relative_to(self.movies.parent)))).encode())
+        # Publication and warming must survive a failed or interrupted scrape.
+        if not row['signature']:
+            self.jelly('/Library/Media/Updated', {'Updates': [{'Path': str(local), 'UpdateType': 'Created'}]})
+            db.execute("UPDATE work SET signature='created' WHERE path=?", (row['path'],))
         tracks.extend((p, f) for p, f in folder.items() if p.suffix.lower() in SUB and base(p) == path.stem)
         hashes = subtitles(local, tracks, self.cloud, db)
         show = None
@@ -233,15 +237,14 @@ class Pilipala(_PluginBase):
         stamp = digest(repr((local.stat().st_mtime_ns, hashes, local.with_suffix('.nfo').stat().st_mtime_ns,
                              sorted((f.name, f.stat().st_mtime_ns) for f in (show or local.parent).iterdir()
                                     if not f.is_symlink() and f.stem in ('poster', 'tvshow', local.stem + '-poster')))).encode())
-        if stamp != row['signature']:
-            action = 'Modified' if row['signature'] else 'Created'
-            self.jelly('/Library/Media/Updated', {'Updates': [{'Path': str(local), 'UpdateType': action}]})
+        if row['signature'] and stamp != row['signature']:
+            self.jelly('/Library/Media/Updated', {'Updates': [{'Path': str(local), 'UpdateType': 'Modified'}]})
         db.execute('UPDATE work SET signature=?,due=CASE WHEN rev=? THEN NULL ELSE due END,misses=0 WHERE path=?',
                    (stamp, row['rev'], row['path']))
 
     def warm(self, db, full):
         # Indexing is asynchronous. Never repeat an uncertain read in the same pass.
-        rows = db.execute('SELECT path FROM work WHERE due IS NULL AND misses=0 AND warm=1').fetchall()
+        rows = db.execute('SELECT path FROM work WHERE signature IS NOT NULL AND warm=1').fetchall()
         if not rows:
             return
         pending = {str(self.local(Path(row[0]))): row[0] for row in rows}

@@ -285,14 +285,31 @@ def test_failed_identification_foreign_storage_and_untrusted_name():
         t.send('/media/Movies/old.strm')
         t.advance()
         assert not t.row() and not t.remote.calls
+
+
+def test_scraper_failure_leaves_playable_movie_and_one_pending_art_update():
+    with trial() as t:
         t.remote.files[Path(MOVIE)] = 42
         t.scraped = False
         t.send()
+        def updates():
+            return [u['UpdateType'] for u in t.updates]
+        def check_order(entry, **kwargs):
+            assert t.local().exists() and updates() == ['Created']
+            return False, 'missing'
+        with patch.object(t, 'scrape_metadata', side_effect=check_order):
+            t.advance()
+        assert t.row()['misses'] == 1 and t.row()['due'] and updates() == ['Created']
+        t.restart()
         t.advance()
-        assert t.row()['misses'] == 1 and not t.updates
-        t.scraped = True
+        assert len(t.reads) == 1 and not t.local().with_suffix('.nfo').exists()
         t.advance(301)
-        assert len(t.updates) == 1
+        assert updates() == ['Created'] and t.row()['misses'] == 2
+        t.scraped = True
+        t.advance(1801)
+        t.app.reconcile()
+        assert t.local().with_suffix('.nfo').exists() and t.row()['due'] is None
+        assert updates() == ['Created', 'Modified'] and len(t.reads) == 1
 
 
 def test_restart_in_middle_and_newer_event_not_lost():
@@ -309,17 +326,19 @@ def test_restart_in_middle_and_newer_event_not_lost():
                 pass
             else:
                 assert False
-        assert t.local().exists() and not t.updates
+        assert t.local().exists() and [u['UpdateType'] for u in t.updates] == ['Created']
         t.restart()
-        def resend(path, body):
-            t.send()
+        def resend(path, body=None):
+            if body:
+                t.send()
             return t.jelly(path, body)
         t.app.jelly = resend
         t.advance()
         assert t.row()['due'] is not None
         t.restart()
         t.advance()
-        assert t.row()['due'] is None and len(t.updates) == 1
+        assert t.row()['due'] is None and len(t.reads) == 1
+        assert [u['UpdateType'] for u in t.updates] == ['Created', 'Modified']
 
 
 def test_empty_library_import_does_not_probe_back_catalog_but_lost_event_recovers():
@@ -591,10 +610,10 @@ def test_locked_sweep_and_restart_after_partial_publication():
         with (t.root / 'run.lock').open('a') as held:
             plugin.fcntl.flock(held, plugin.fcntl.LOCK_EX)
             t.advance()
-            assert not t.updates
+            assert [u['UpdateType'] for u in t.updates] == ['Created']
         t.advance()
         assert not t.row('SELECT scan FROM control')[0]
-        assert len(t.updates) == 1 and not t.reads
+        assert [u['UpdateType'] for u in t.updates] == ['Created', 'Modified'] and not t.reads
 
 
 def test_late_subtitle_for_existing_import_needs_a_unique_release():
