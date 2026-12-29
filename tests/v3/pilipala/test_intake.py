@@ -215,7 +215,7 @@ def test_intake_correction_single_use_and_disabled():
         assert not intake.correct(*args, confirm=preview['preview_id'], actor='one')['ok']
         assert cloud.moves == 1 and not intake.held(app)
         rule, = intake.memories(app)
-        assert 'pack/Demo.S00E07.mkv' in rule['scope'] and 'S00E07' in rule['scope']
+        assert rule['scope'] == preview['memory']['scope'] == 'pack/Demo.S00E07.mkv → TMDB 91 S00E07'
         assert intake.revoke(app, rule['id'], 'one')['ok'] and not intake.memories(app)
 
 
@@ -259,6 +259,8 @@ def test_intake_late_version_needs_separate_confirmation():
             intake.round(app)
             held, = intake.held(app)
             assert held['late_version'] and held['reason'] == '这一集已经有了，另一个版本等你决定'
+            assert held['number'] == 'S00E07' and 'S00E07' in held['evidence'] and '701' in held['evidence']
+            assert 'step_id' not in held
             assert not cloud.moves and not app.jelly.called
             args = (app, held['item_id'], 91, 'episode', 0, [7], False)
             assert not intake.correct(*args, actor='one')['ok']
@@ -525,7 +527,7 @@ def test_intake_movie_and_ordinary_show_preserve_stock_names():
                 assert request.target_path == str(root) and request.fileitem.path == source
                 assert request.type_name == ('电影' if movie else '电视剧')
                 reply = dict(source=source, source_storage='remote', source_item=body['fileitem'], target=dest,
-                             type=request.type_name, success=True)
+                             type=request.type_name, title='Demo (2024)', success=True)
                 if movie:
                     assert 'season' not in body and 'episode_detail' not in body
                 else:
@@ -570,13 +572,13 @@ def test_intake_alert_rolls_back_with_review_and_reuses_opaque_id():
 
 
 def test_intake_alert_is_not_visible_ahead_of_the_review():
-    for mode, status in (('hold', 'hold'), ('accepted', 'uncertain'), ('retry', 'retry'), ('preview', 'hold')):
+    for mode, status in (('hold', 'hold'), ('accepted', 'uncertain'), ('preview', 'hold')):
         with fixture() as (app, cloud), closing(app.database()) as reader:
             cloud.fail = mode
             intake.round(app)
             key, = reader.execute('SELECT id FROM intake').fetchone()
             if mode == 'preview':
-                reader.execute("UPDATE intake SET status='preview'")
+                reader.execute("UPDATE intake SET status='preview',actor='admin'")
             seen = []
             record = intake.alert.hold
 
@@ -585,13 +587,241 @@ def test_intake_alert_is_not_visible_ahead_of_the_review():
                 seen.append((writer.in_transaction, ref, reader.execute('SELECT status FROM intake').fetchone()[0],
                              reader.execute('SELECT count(*) FROM transfer_alert').fetchone()[0]))
 
-            def unavailable(files):
-                return {f.path: dict(candidates=[], error='资料缺页', retry=1800) for f in files}
-
-            with patch.object(intake.alert, 'hold', observe), patch.object(
-                    facts, 'gather', unavailable if mode == 'retry' else facts.gather):
+            with patch.object(intake.alert, 'hold', observe):
                 intake.round(app)
             before = {'preview': 'preview', 'accepted': 'moving'}.get(mode, 'waiting')
             assert seen == [(True, key, before, 0)], (mode, seen)
             assert reader.execute('SELECT status FROM intake').fetchone()[0] == status
             assert reader.execute('SELECT ref FROM transfer_alert').fetchone()[0] == key
+
+
+def test_intake_review_quotes_release_marks_without_selecting_a_group():
+    from app.plugins.pilipala import page
+
+    gather_records = facts.gather
+    with fixture() as (app, cloud):
+        src = '/in/pack/[Example] Demo OVA 01 #15.mkv'
+        cloud.files = {src: item(src)}
+        cloud.fail = 'hold'
+        meta = SimpleNamespace(name='Demo', year=2024, type=None, begin_season=1, media_id=None,
+                               episode_list=[1], resource_team='Example')
+        host = Mock()
+        host.search.page = host.search.total_pages = 1
+        host.search.total_results = 0
+        host.search.multi.return_value = []
+        with patch.object(facts, 'MetaInfoPath', return_value=meta), patch.object(facts, 'TmdbApi', return_value=host), \
+                patch.object(facts, 'MediaChain') as chain, patch.object(facts, 'gather', gather_records):
+            chain.return_value.recognize_media.return_value = None
+            intake.round(app)
+            intake.round(app)
+        held, = intake.held(app)
+        assert 'Example' in held['group'] and held['number'] == 'OVA 01、#15'
+        assert not held.get('evidence') and 'step_id' not in held
+        assert page._item(app, held)['number'] == held['number']
+        with closing(app.database()) as db:
+            evidence = json.loads(db.execute('SELECT evidence FROM intake').fetchone()[0])
+            assert 'group' not in evidence  # A release team is not a TMDB episode group.
+        assert not cloud.moves and host.search.multi.call_count == 1
+
+
+def test_intake_ignored_sibling_only_leaves_logical_collision_while_unchanged():
+    from app.plugins.pilipala import rules
+    with fixture() as (app, cloud), patch.object(intake, '_rules', return_value=rules):
+        other = SRC.replace('.mkv', '.mp4')
+        cloud.files[other] = item(other)
+        intake.round(app)
+        intake.round(app)
+        rows = {Path(r['path']).suffix: r['item_id'] for r in intake.held(app)}
+        assert set(rows) == {'.mkv', '.mp4'} and not cloud.requests
+        args = (app, rows['.mp4'], 0, 'ignore', None, [], False)
+        reply = intake.correct(*args, actor='admin')
+        assert reply['ok'] and intake.correct(*args, actor='admin', confirm=reply['preview_id'])['ok']
+        selection = (app, rows['.mkv'], 91, 'episode', 0, [7], False)
+        preview = intake.correct(*selection, actor='admin')
+        assert preview['ok'] and cloud.requests == [True] and other in cloud.files, preview
+        cloud.files[other].modify_time += 1
+        assert not intake.correct(*selection, actor='admin', confirm=preview['preview_id'])['ok']
+        assert not intake.correct(*selection, actor='admin')['ok'] and not cloud.moves
+
+
+def test_intake_retry_notice_after_day_then_separate_review():
+    with fixture() as (app, cloud), closing(app.database()) as db, patch.object(intake, 'time') as clock:
+        clock.return_value = 100
+        intake.round(app)
+        def incomplete(files):
+            return {f.path: dict(candidates=[], error='资料缺页', retry=1800) for f in files}
+        with patch.object(facts, 'gather', incomplete):
+            for elapsed in (0, 86399, 88200, 93000):
+                clock.return_value = 400 + elapsed
+                intake.round(app)
+                retry, = intake.held(app)
+                assert retry['status'] == 'retry'
+                assert db.execute('SELECT count(*) FROM transfer_alert').fetchone()[0] == int(elapsed > 86400)
+        cloud.fail = 'hold'
+        clock.return_value += 1900
+        intake.round(app)
+        held, = intake.held(app)
+        assert held['status'] == 'hold' and held['item_id'] == retry['item_id']
+        assert db.execute('SELECT count(*) FROM transfer_alert').fetchone()[0] == 2
+
+
+def test_intake_restart_unsubmitted_automatic_preview_only():
+    with fixture() as (app, cloud), closing(app.database()) as db:
+        intake.round(app)
+        db.execute("UPDATE intake SET status='preview',slot='temporary'")
+        intake.round(app)
+        assert cloud.moves == 1 and cloud.requests == [True, False]
+        assert not intake.held(app) and not db.execute('SELECT * FROM transfer_alert').fetchone()
+
+
+def test_intake_many_names_are_selectable_but_missing_data_is_not():
+    with fixture() as (app, cloud):
+        def broad(files):
+            return {f.path: dict(candidates=[dict(SHOW)], error='同名作品太多，请在文件夹名里写上年份') for f in files}
+        with patch.object(facts, 'gather', broad):
+            intake.round(app)
+            intake.round(app)
+            held, = intake.held(app)
+            selection = (app, held['item_id'], 91, 'episode', 0, [7], False)
+            preview = intake.correct(*selection, actor='admin')
+            assert preview['ok'] and cloud.requests == [True] and not cloud.moves
+
+
+def test_facts_filter_before_seasons_and_handle_year_search():
+    from datetime import date
+    host = Mock()
+    query = host.search
+    query.page = query.total_pages = 1
+    query.total_results = 12
+    query.multi.return_value = [dict(media_type='tv', id=i) for i in range(1, 13)]
+
+    def title(mid, **kwargs):
+        alias = 'Demo' if mid == 10 else 'Other'
+        return dict(id=mid, name='Show'+str(mid), first_air_date='2024-01-01', genres=[{'id': 16}],
+                    alternative_titles={'results': [dict(title=alias)]}, seasons=[dict(season_number=1, episode_count=1)])
+    host.tv.details.side_effect = title
+    def season(tv_id, season_num):
+        return dict(season_number=1, episodes=[dict(episode_number=1, id=tv_id*100, season_number=1)])
+    host.season_obj.details.side_effect = season
+    meta = SimpleNamespace(name='Demo', year=2024, type=None, begin_season=1, media_id=None, episode_list=[1])
+    picked = SimpleNamespace(media_source='themoviedb', media_id='91', tmdb_id=None, title='Demo', year='2024',
+                             type=SimpleNamespace(name='TV'))
+    inputs = [File('Demo.2024.S01E01.mkv', 2, '1'), File('Demo.2024.S01E02.mkv', 2, '1')]
+    with patch.object(facts, 'TmdbApi', return_value=host), patch.object(facts, 'MediaChain') as chain, \
+            patch.object(facts, 'MetaInfoPath', return_value=meta):
+        chain.return_value.recognize_media.return_value = picked
+        found = facts.gather(inputs)
+        entry = found[inputs[0].path]
+        assert {c['media_id'] for c in entry['candidates']} == {10, 91}, entry
+        date.fromisoformat(entry['today'])
+        assert host.tv.details.call_count == 13 and host.season_obj.details.call_count == 2
+        query.total_pages, query.total_results = 7, 138
+        no_year = File('Demo.S01E01.mkv', 2, '1')
+        entry = facts.gather([no_year])[no_year.path]
+        assert not entry.get('retry') and '同名作品太多' in entry['error']
+        assert [c['media_id'] for c in entry['candidates']] == [91]
+        query.movies.assert_not_called()
+
+        def many(**kwargs):
+            query.total_pages, query.total_results = 7, 138
+            return [dict(media_type='tv', id=1)]
+        def empty(**kwargs):
+            query.total_pages, query.total_results = 0, 0
+            return []
+        query.multi.side_effect = many
+        query.movies.side_effect = query.tv_shows.side_effect = empty
+        entry = facts.gather(inputs)[inputs[0].path]
+        assert not entry.get('error') and entry['require_mp'] and [c['media_id'] for c in entry['candidates']] == [91]
+        assert str(query.movies.call_args.kwargs['year']) == str(query.tv_shows.call_args.kwargs['release_year']) == '2024'
+        query.movies.assert_called_once()
+        query.tv_shows.assert_called_once()
+        chain.return_value.recognize_media.return_value = None
+        assert facts.gather(inputs)[inputs[0].path]['error']
+
+
+def test_intake_site_template_adopted_only_after_validated_double_preview():
+    from app.plugins.pilipala import rules
+    for fail in (None, 'title', 'media_id', 'root', 'level', 'extension', 'file_number', 'season',
+                 'changed', 'traversal', 'registered', 'wrong_tag', 'two_numbers'):
+        with fixture() as (app, cloud), patch.object(intake, '_rules', return_value=rules):
+            source = '/in/Demo.S01E01.mkv'
+            target = '/lib/Series/Demo (2024)/Season 1/Demo - S01E01 - Pilot.mkv'
+            cloud.files = {source: item(source)}
+            if fail == 'registered':
+                old = '/lib/Series/Demo original [tmdbid=91]/Season 1/Demo S01E02.mkv'
+                cloud.files[old] = item(old)
+
+            def gather(files):
+                return {f.path: dict(candidates=[dict(SHOW, genre_ids=[18])], mp=dict(kind='episode', media_id=91, season=1, episodes=[1]))
+                        for f in files}
+
+            def manual(body):
+                cloud.requests.append(body['preview'])
+                destination = {
+                    'root': target.replace('/Series/', '/Movies/'), 'level': target.replace('/Season 1/', '/'),
+                    'extension': target.replace('.mkv', '.mp4'), 'file_number': target.replace('E01', 'E02'),
+                    'two_numbers': target.replace('Pilot', 'S01E02'), 'traversal': target.replace('/Season 1/', '/../'),
+                    'wrong_tag': target.replace(' (2024)', ' [tmdbid=92]'),
+                }.get(fail, target)
+                if fail == 'changed' and len(cloud.requests) > 1:
+                    destination = target.replace('Pilot', 'Changed')
+                reply = dict(source=source, source_storage='remote', source_item=body['fileitem'], target=destination,
+                             type='电视剧', title='Other (2024)' if fail == 'title' else 'Demo (2024)',
+                             season=2 if fail == 'season' else 1, episode=1, success=True)
+                if fail == 'media_id':
+                    reply['media_id'] = '99'
+                if not body['preview']:
+                    cloud.moves += 1
+                    del cloud.files[source]
+                    cloud.files[destination] = item(destination)
+                    reply['state'] = 'completed'
+                return dict(success=True, data=dict(items=[reply]))
+            with patch.object(facts, 'gather', gather), patch.object(intake, '_manual', manual):
+                intake.round(app)
+                intake.round(app)
+            if fail:
+                assert not cloud.moves and intake.held(app) and source in cloud.files, fail
+            else:
+                assert cloud.requests == [True, True, False] and target in cloud.files, intake.held(app)
+                with closing(app.database()) as db:
+                    assert intake.publication(db, target)['episode_ids'] == [101]
+
+
+def test_intake_movie_site_template_and_late_version_reason():
+    from app.plugins.pilipala import rules
+    with fixture() as (app, cloud), patch.object(intake, '_rules', return_value=rules):
+        source = '/in/Demo (2024).mkv'
+        target = '/lib/Movies/Demo (2024)/Movie Custom.mkv'
+        cloud.files = {source: item(source)}
+
+        def gather(files):
+            return {f.path: dict(candidates=[dict(SHOW, kind='movie')], mp=dict(kind='movie', media_id=91),
+                                 error=facts.TOO_MANY) for f in files}
+
+        def manual(body):
+            cloud.requests.append(body['preview'])
+            return dict(success=True, data=dict(items=[dict(source=source, source_storage='remote', target=target,
+                        type='电影', title='Demo (2024)', success=True)]))
+
+        with patch.object(facts, 'gather', gather), patch.object(intake, '_manual', manual):
+            intake.round(app)
+            intake.round(app)
+            held, = intake.held(app)
+            args = (app, held['item_id'], 91, 'movie', None, [], False)
+            preview = intake.correct(*args, actor='admin')
+            assert preview['dest'] == 'Demo (2024)/Movie Custom.mkv', preview
+            assert cloud.requests == [True, True]
+            previous = target.replace('Custom', 'Previous')
+            cloud.files[previous] = item(previous)
+            assert not intake.correct(*args, actor='admin', confirm=preview['preview_id'])['ok']
+            assert intake.held(app)[0]['reason'] == '这部电影已经有了，另一个版本等你决定'
+            assert all(cloud.requests) and not cloud.moves
+
+
+def test_intake_same_destination_explains_which_copy_stays():
+    with fixture() as (app, cloud), closing(app.database()) as db:
+        db.execute("INSERT INTO work(path,size,due,warm) VALUES(?,125,0,0)", (DST,))
+        intake.round(app)
+        intake.round(app)
+        held, = intake.held(app)
+        assert held['reason'] == '同名的一份已经收下，这一份等你决定' and not cloud.moves

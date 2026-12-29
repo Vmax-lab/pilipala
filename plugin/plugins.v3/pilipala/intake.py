@@ -39,6 +39,8 @@ def install(db):
             UNIQUE(storage, src, stamp), UNIQUE(storage, slot));
         CREATE INDEX IF NOT EXISTS intake_dest ON intake(dest);
     """)
+    if 'retry_since' not in {row[1] for row in db.execute('PRAGMA table_info(intake)')}:
+        db.execute('ALTER TABLE intake ADD COLUMN retry_since REAL')
 
 
 def _json(value):
@@ -142,7 +144,43 @@ def _preview(db, key, body, plan, dst):
         _require(row.get('season') == plan['season'] and row.get('episode') == numbers[0] and
                  (row.get('episode_end') if row.get('episode_end') is not None else row.get('episode')) == numbers[-1],
                  '预览的季号、起始集或结束集不符。')
-    _require(actual == str(dst), '预览路径与裁决不符，请对照预期和实际落点。')
+    if plan['root'] != 'anime':
+        _require(row.get('title') == plan['title_year'] and str(row.get('media_id', plan['media_id'])) ==
+                 str(plan['media_id']), '预览作品与裁决不符。')
+        if plan['action'] == 'movie':
+            _require(all(row.get(k) is None for k in ('season', 'episode', 'episode_end')), '电影预览不应出现季集。')
+    if dst is not None:
+        _require(actual == str(dst), '预览路径与裁决不符，请对照预期和实际落点。')
+    return actual
+
+
+def _plan(app, db, row, package, verdict, entry):
+    """For stock templates verify a first proposal, then reserve it for a second exact preview."""
+    from . import valid
+    plan = _describe(verdict, entry)
+    if plan['root'] == 'anime' or plan['action'] == 'extra':
+        return plan
+    root = _roots(app)[plan['root']]
+    src = Path(row['src'])
+    body = _request(package[src], plan, root)
+    actual = _preview(db, row['id'], body, plan, None)
+    dst = Path(actual or '')
+    _require(valid(dst) and dst.is_relative_to(root) and str(dst) == actual and dst.suffix == src.suffix,
+             '预览落点越界、名称不安全或扩展名变化。')
+    relative = dst.relative_to(root)
+    tv = plan['action'] == 'episode'
+    _require(len(relative.parts) == (3 if tv else 2), '预览目录层级不符。')
+    ids = re.findall(r'(?i)tmdb(?:id)?[= :_-]+(\d+)\b', str(relative))
+    _require(all(int(mid) == plan['media_id'] for mid in ids), '预览路径里的作品编号冲突。')
+    _require(not plan.get('existing_dir') or relative.parts[0] == plan['existing_dir'], '预览未沿用已有作品目录。')
+    if tv:
+        labels = re.findall(r'(?i)S(\d+)E(\d+)(?:-?E?(\d+))?', dst.stem)
+        _require(len(labels) == 1, '剧集文件名缺少唯一季集号。')
+        season, first, last = labels[0]
+        _require((int(season), int(first), int(last or first)) ==
+                 (plan['season'], plan['episodes'][0], plan['episodes'][-1]), '剧集文件名里的季集不符。')
+    plan['dest'] = str(relative)
+    return plan
 
 
 def publication(db, path):
@@ -199,10 +237,14 @@ def _describe(verdict, entry):
                   m['kind'] == ('movie' if verdict.root == 'movie' else 'episode')]
     _require(len(candidates) == 1, '作品类型或编号不唯一。')
     media = candidates[0]
-    if verdict.root in ('series', 'movie') and verdict.action != 'extra' and not entry.get('correction'):
+    if entry.get('require_mp') or (verdict.root in ('series', 'movie') and verdict.action != 'extra'
+                                  and not entry.get('correction')):
         mp = entry.get('mp') or {}
         _require((mp.get('kind'), mp.get('media_id')) == (media['kind'], media['media_id']),
                  '整理器尚未确定影片或剧集身份。')
+    if verdict.root != 'anime' and verdict.action != 'extra':
+        plan.update(title_year=f"{media['title']} ({media['year']})",
+                    existing_dir=media.get('registered_dir') or media.get('existing_dir'))
     ids = []
     if verdict.action == 'episode':
         eps = list(verdict.episodes)
@@ -302,7 +344,16 @@ def _hold(db, key, reason, *, retry=False):
             status=CASE WHEN status IN ('moving','uncertain') THEN 'uncertain' ELSE ? END,
             slot=CASE WHEN status IN ('moving','uncertain') THEN slot END WHERE id=?""",
             (reason, 'retry' if retry else 'hold', key))
-        if changed.rowcount:
+        if not changed.rowcount:
+            return
+        if retry:
+            now = time()
+            since, = db.execute("""UPDATE intake SET retry_since=coalesce(retry_since,?)
+                                   WHERE id=? RETURNING retry_since""", (now, key)).fetchone()
+            if now - since > 86400:
+                # A later, actionable hold must still receive its own reminder.
+                alert.hold(db, sha256(('retry:'+key).encode()).hexdigest())
+        else:
             alert.hold(db, key)
 
 
@@ -312,7 +363,7 @@ def _submit(app, db, cloud, row, plan, package, *, preview=False, memory=None, a
     root = _roots(app)[plan['root']]
     dst = root / plan['dest']
     slot = _key(dst.with_suffix(''))
-    _require(not db.execute('SELECT 1 FROM work WHERE path=?', (str(dst),)).fetchone(), '已有入库记录。')
+    _require(not db.execute('SELECT 1 FROM work WHERE path=?', (str(dst),)).fetchone(), '同名的一份已经收下，这一份等你决定')
     try:
         db.execute("""UPDATE intake SET plan=?,dest=?,slot=?,status='preview',actual=NULL,
                       memory=?,actor=?,version=? WHERE id=?""",
@@ -417,19 +468,28 @@ def _existing(app, db, cloud, evidence):
             if len(dirs) > 1:
                 entry['error'] = '同一作品已在多个目录出现。'
             elif dirs:
-                m.update(existing_roots=[dirs[0][0]], existing_dir=dirs[0][1])
+                root, folder = dirs[0]
+                m.update(existing_roots=[root], registered_dir=folder)
+                if re.search(r'(?i)tmdb(?:id)?[= :_-]+\d+\b', folder):
+                    m['existing_dir'] = folder
 
 
 def _batch(app, db, cloud, package, first_seen, correction=None):
     rules = _rules()
+    # Ignore only the exact revision in logical collisions. Keep every physical file in package.
+    ignored = {tuple(row) for row in db.execute("SELECT src,stamp FROM intake WHERE storage=? AND status='ignored'",
+                                                (app.storage,))}
     files = [rules.File(str(path.relative_to(app.inbox)), obj.size, str(obj.modify_time))
-             for path, obj in sorted(package.items())]
+             for path, obj in sorted(package.items()) if (str(path), _stamp(obj)) not in ignored]
     evidence = facts.gather(files)
-    if not any(entry.get('retry') for entry in evidence.values()):
-        _existing(app, db, cloud, evidence)
     if correction:
         path, choice = correction
-        evidence[path]['correction'] = choice
+        entry = evidence[path]
+        if entry.get('error') == facts.TOO_MANY and not entry.get('retry'):
+            del entry['error']
+        entry['correction'] = choice
+    if not any(entry.get('retry') for entry in evidence.values()):
+        _existing(app, db, cloud, evidence)
     memories = [json.loads(r[0]) for r in db.execute("""SELECT memory FROM intake WHERE storage=?
                 AND status='done' AND memory IS NOT NULL AND revoked IS NULL AND version=? AND activated<?""",
                 (app.storage, VERSION, first_seen))]
@@ -486,6 +546,9 @@ def _pending(db, store):
 
 
 def _run(app, db, cloud):
+    # Only a durable moving intention can have caused a write. Recheck interrupted automatic previews.
+    db.execute("""UPDATE intake SET status='waiting',slot=NULL,actual=NULL,preview_id=NULL
+                  WHERE storage=? AND status='preview' AND actor IS NULL""", (app.storage,))
     interrupted = db.execute("SELECT id FROM intake WHERE status='preview' AND storage=?", (app.storage,)).fetchall()
     for key, in interrupted:
         _hold(db, key, '预览中断，请重新核对。')
@@ -499,7 +562,7 @@ def _run(app, db, cloud):
     seen = {(str(p), _stamp(x)) for package in packages.values() for p, x in package.items()}
     for row in db.execute("SELECT * FROM intake WHERE storage=? AND status IN ('waiting','hold','retry')", (app.storage,)):
         if (row['src'], row['stamp']) not in seen:
-            db.execute("UPDATE intake SET status='gone',preview_id=NULL WHERE id=?", (row['id'],))
+            db.execute("UPDATE intake SET status='gone',preview_id=NULL,retry_since=NULL WHERE id=?", (row['id'],))
     # Do not let one package with incomplete metadata monopolize every post-backoff attempt.
     retries = {Path(r[0]) for r in db.execute("SELECT src FROM intake WHERE storage=? AND status='retry'",
                                             (app.storage,))}
@@ -520,7 +583,7 @@ def _run(app, db, cloud):
                 continue
             row, entry = waiting[v.path], evidence[v.path]
             key = row['id']
-            db.execute('UPDATE intake SET evidence=?,plan=? WHERE id=?', (_json(entry), _json(v._asdict()), key))
+            db.execute('UPDATE intake SET evidence=?,plan=?,retry_since=NULL WHERE id=?', (_json(entry), _json(v._asdict()), key))
             if v.action == 'ignore':
                 db.execute("UPDATE intake SET status='ignored' WHERE id=?", (key,))
                 continue
@@ -528,7 +591,7 @@ def _run(app, db, cloud):
                 _hold(db, key, entry.get('error') or v.reason)
                 continue
             try:
-                plan = _describe(v, entry)
+                plan = _plan(app, db, row, package, v, entry)
                 versions = _versions(app, db, cloud, plan, current)
                 if versions:
                     plan.update(late_version=True, versions=versions)
@@ -555,7 +618,8 @@ def _locked(app):
             raise Hold('整理进行中，请稍后再试。') from None
         if db.execute('SELECT 1 FROM control WHERE retry>?', (time(),)).fetchone():
             raise Hold('上游退避中，请稍后再试。')
-        yield db
+        with facts.batch():
+            yield db
 
 
 def round(app):
@@ -570,6 +634,24 @@ def round(app):
         return
 
 
+def _review_marks(path, entry, plan):
+    """Display literal release marks and verified IDs. These fields never drive a decision."""
+    fields = {}
+    if entry.get('release_team'):
+        fields['group'] = entry['release_team'] + '（MP 识别，待核）'
+    marks = re.findall(r'(?i)(?:S\d+E|OVA[ ._-]*|OAD[ ._-]*|SP[ ._-]*|(?<!\S)#)\d+(?:\.\d+)?(?:-E?\d+)?'
+                       r'|第\d+(?:\.\d+)?[集话話]', path.stem)
+    if marks:
+        fields['number'] = '、'.join(marks)
+    if plan.get('episode_ids'):
+        numbers = '、'.join(f"S{plan['season']:02d}E{n:02d} 对应单集 {eid}"
+                           for n, eid in zip(plan['episodes'], plan['episode_ids']))
+        fields['evidence'] = f"TMDB 剧集 {plan['media_id']} 的默认季表，{numbers}"
+    elif plan.get('action') == 'movie' and plan.get('media_id'):
+        fields['evidence'] = f"TMDB 电影 {plan['media_id']}"
+    return fields
+
+
 def held(app):
     if not app.enabled:
         return []
@@ -579,8 +661,9 @@ def held(app):
                              AND status IN ('hold','retry','moving','uncertain') ORDER BY seen""", (app.storage,)):
             entry = json.loads(row['evidence'] or '{}')
             plan = json.loads(row['plan'] or '{}')
-            items.append(dict(plan, id=row['id'], item_id=row['id'],
-                              path=str(Path(row['src']).relative_to(app.inbox)), actual=row['actual'],
+            path = Path(row['src']).relative_to(app.inbox)
+            items.append(dict(plan, **_review_marks(path, entry, plan), id=row['id'], item_id=row['id'],
+                              path=str(path), actual=row['actual'],
                               status=row['status'] if row['status'] in ('hold', 'retry') else 'uncertain',
                               reason=row['reason'] or '等待核实移动结果。', mp=entry.get('mp'),
                               candidates=entry.get('candidates', [])))
@@ -647,7 +730,7 @@ def correct(app, item_id, media_id, kind, season, episodes, remember, *, confirm
             _require(not entry.get('error') and v.action == kind and (kind == 'ignore' or
                      (v.media_id == media_id and v.season == season and list(v.episodes) == episodes)),
                      entry.get('error') or v.reason or '选择和核实结果不符。')
-            plan = v._asdict() if kind == 'ignore' else _describe(v, entry)
+            plan = v._asdict() if kind == 'ignore' else _plan(app, db, row, package, v, entry)
             versions = _versions(app, db, cloud, plan, set())
             if kind != 'ignore' and bool(versions) != late:
                 plan.update(late_version=bool(versions), versions=versions)
@@ -671,7 +754,7 @@ def correct(app, item_id, media_id, kind, season, episodes, remember, *, confirm
                     token = uuid4().hex
                     db.execute('UPDATE intake SET preview_id=?,actor=?,selection=? WHERE id=?',
                                (token, str(actor), selection, item_id))
-                    result = dict(ok=True, status='preview', preview_id=token, root=v.root, dest=v.dest,
+                    result = dict(ok=True, status='preview', preview_id=token, root=plan['root'], dest=plan['dest'],
                                   message='请核对预览后确认。')
                     if memory:
                         result['memory'] = dict(scope=_scope(app, row, plan), affected=[v.path], next='仅此发行号，不外推。')
