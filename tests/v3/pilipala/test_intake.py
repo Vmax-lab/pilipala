@@ -541,3 +541,57 @@ def test_intake_movie_and_ordinary_show_preserve_stock_names():
                 intake.round(app)
                 intake.round(app)
             assert list(cloud.files) == [dest], intake.held(app)
+
+
+def test_intake_alert_rolls_back_with_review_and_reuses_opaque_id():
+    with fixture() as (app, cloud), closing(app.database()) as db:
+        intake.round(app)
+        key, = db.execute("SELECT id FROM intake WHERE status='waiting'").fetchone()
+        record = intake.alert.hold
+
+        def interrupted(writer, ref):
+            record(writer, ref)
+            raise InterruptedError
+
+        with patch.object(intake.alert, 'hold', interrupted):
+            try:
+                intake._hold(db, key, '待核')
+            except InterruptedError:
+                pass
+            else:
+                raise AssertionError('missing alert')
+        assert not db.in_transaction
+        assert db.execute('SELECT status FROM intake').fetchone()[0] == 'waiting'
+        assert not db.execute('SELECT ref FROM transfer_alert').fetchone()
+        intake._hold(db, key, '待核')
+        intake._hold(db, key, '重新核对')
+        assert [r[0] for r in db.execute('SELECT ref FROM transfer_alert')] == [key]
+        assert intake.held(app)[0]['item_id'] == key
+
+
+def test_intake_alert_is_not_visible_ahead_of_the_review():
+    for mode, status in (('hold', 'hold'), ('accepted', 'uncertain'), ('retry', 'retry'), ('preview', 'hold')):
+        with fixture() as (app, cloud), closing(app.database()) as reader:
+            cloud.fail = mode
+            intake.round(app)
+            key, = reader.execute('SELECT id FROM intake').fetchone()
+            if mode == 'preview':
+                reader.execute("UPDATE intake SET status='preview'")
+            seen = []
+            record = intake.alert.hold
+
+            def observe(writer, ref):
+                record(writer, ref)
+                seen.append((writer.in_transaction, ref, reader.execute('SELECT status FROM intake').fetchone()[0],
+                             reader.execute('SELECT count(*) FROM transfer_alert').fetchone()[0]))
+
+            def unavailable(files):
+                return {f.path: dict(candidates=[], error='资料缺页', retry=1800) for f in files}
+
+            with patch.object(intake.alert, 'hold', observe), patch.object(
+                    facts, 'gather', unavailable if mode == 'retry' else facts.gather):
+                intake.round(app)
+            before = {'preview': 'preview', 'accepted': 'moving'}.get(mode, 'waiting')
+            assert seen == [(True, key, before, 0)], (mode, seen)
+            assert reader.execute('SELECT status FROM intake').fetchone()[0] == status
+            assert reader.execute('SELECT ref FROM transfer_alert').fetchone()[0] == key
