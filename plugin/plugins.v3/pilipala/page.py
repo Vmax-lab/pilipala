@@ -93,9 +93,13 @@ def _matches(row, pick):
             and (len(pick.episodes) == 1 or pick.episodes[1] == pick.episodes[0] + 1))
 
 
-def _enabled(app):
+def _actor(app, user):
+    actor = str(getattr(user, 'id', None) or '').strip()
+    if not actor:
+        raise HTTPException(403, '缺少管理员编号，请重新登录')
     if not app.enabled:
         raise HTTPException(409, '本地直放库已停用')
+    return actor
 
 
 def get_api(app):
@@ -110,14 +114,14 @@ def get_api(app):
                     memories=[_select(m, 'id scope actor created_at version') for m in intake.memories(app)])
 
     def correct(pick: Correction, user=admin):
-        _enabled(app)
+        actor = _actor(app, user)
         from . import intake
         row = next((r for r in intake.held(app) if r['item_id'] == pick.item_id), None)
         if not row or row['status'] != 'hold' or not _matches(row, pick):
             raise HTTPException(409, '条目或选择已变化，请刷新后重新核对')
         options = {'accept_version': True} if pick.accept_version else {}
         result = intake.correct(app, pick.item_id, pick.media_id, pick.kind, pick.season, pick.episodes,
-                                pick.remember, actor=str(user.id), confirm=pick.confirm, **options)
+                                pick.remember, actor=actor, confirm=pick.confirm, **options)
         reply = _select(result, 'ok status message preview_id')
         reply.update(_locations(app, result))
         if result.get('memory'):
@@ -125,9 +129,9 @@ def get_api(app):
         return reply
 
     def revoke(request: Revocation, user=admin):
-        _enabled(app)
+        actor = _actor(app, user)
         from . import intake
-        return _select(intake.revoke(app, request.memory_id, str(user.id)), 'ok message')
+        return _select(intake.revoke(app, request.memory_id, actor), 'ok message')
 
     return [{'path': '/' + handler.__name__, 'endpoint': handler, 'methods': [method], 'auth': 'bear'}
             for handler, method in [(held, 'GET'), (correct, 'POST'), (revoke, 'POST')]]

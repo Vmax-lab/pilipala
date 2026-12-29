@@ -23,7 +23,7 @@ IGNORE = dict(item_id='rev|a', media_id=0, kind='ignore', season=None, episodes=
 
 
 @contextmanager
-def review(admin=True, **fields):
+def review(admin=True, user_id=25, **fields):
     app = SimpleNamespace(enabled=True, movies=Path('/media/Movies'), shows=Path('/media/Shows'),
                           anime=Path('/media/Anime'))
     row = dict(path='[星组] 云灯环线/OVA 01.mkv', status='hold', candidates=[SHOW], storage='private',
@@ -37,7 +37,7 @@ def review(admin=True, **fields):
                                        dest='云灯环线/特别篇/云灯环线 S00E07.mkv', storage='private')
     intake.revoke.return_value = dict(ok=True, message='已撤销')
     api = FastAPI()
-    principal = SimpleNamespace(id=25, is_superuser=admin, is_active=True)
+    principal = SimpleNamespace(id=user_id, is_superuser=admin, is_active=True)
     api.dependency_overrides[get_current_user] = lambda: principal
     app.get_api = lambda: page.get_api(app)
     with patch.object(plugin, 'intake', intake, create=True):
@@ -66,6 +66,15 @@ def test_review_admin_and_disabled():
         assert client.post('/correct', json=PICK).status_code == 409
         assert client.post('/revoke', json={'memory_id': 'memo'}).status_code == 409
         assert not intake.mock_calls
+
+
+def test_review_requires_administrator_id():
+    for user_id in (None, '', '   '):
+        with review(user_id=user_id) as (client, _, intake):
+            assert client.post('/correct', json=PICK).status_code == 403
+            assert client.post('/correct', json=dict(PICK, confirm='p/5')).status_code == 403
+            assert client.post('/revoke', json={'memory_id': 'memo'}).status_code == 403
+            assert not intake.mock_calls
 
 
 def test_review_special_preview_confirmation_and_revoke():
