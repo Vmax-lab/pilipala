@@ -830,14 +830,68 @@ def test_anime_alias_seasons():
 def test_anime_season_evidence():
     item = tv(31, "咒海回廊", 2020, [2, 59])
     mp = dict(kind="episode", media_id=31, season=2, episodes=[5])
-    for path in ("咒海回廊 - 05.mkv", "咒海回廊 S01E05.mkv", "咒海回廊 S00E01.mkv"):
-        assert run(path, [item], mp=mp).action == "hold"
+    for path, n in (("咒海回廊 - 05.mkv", 5), ("咒海回廊 S01E05.mkv", 5), ("咒海回廊 S00E01.mkv", 1)):
+        assert run(path, [item], mp=dict(mp, episodes=[n])).action == "hold"
         for season in (None, 1):
             assert run(path, [item], mp=dict(mp, season=season)).action == "episode"
     item["seasons"].update({"2": {"60": 1001, "61": 1002}, "3": {"62": 1003}})
+    mp = dict(mp, episodes=[62])
     assert run("咒海回廊 62.mkv", [item], mp=mp).season == 3
     assert run("咒海回廊 S03E62.mkv", [item], mp=mp).action == "hold"
     assert run("咒海回廊 S02E60.mkv", [item], mp=mp).season == 2
+
+
+def test_anime_season_names():
+    names = {"0": "第 3 季", "1": "第 1 季", "2": "第二季", "3": "远行篇", "4": ["第 3 季", "Season 4"]}
+    base = dated(tv(72, "白帆旅记", 2021, [4, 11, 12, 6, 12], ["白帆旅记 第三季"]))
+    base["season_years"] = {"1": 2021, "2": 2023, "3": 2024, "4": 2026}
+    item = dict(base, season_names=names)
+    mp = dict(kind="episode", media_id=72, season=3, episodes=[2])
+    for suffix in ("第三季 - 02", "第 3 季 - 02", "Season 3 - 02", "3rd Season - 02",
+                   "S03E02", "S3 - 02", "S4 - 02", "第 4 季 - 02", "Season 3/02"):
+        path = f"白帆旅记 {suffix}.mkv"
+        v = run(path, [item], mp=mp)
+        assert (v.action, v.dest, v.reason) == ("hold", "", "TMDB 的季号和片名里的季号对不上，请选一次"), (path, v)
+    for title in ("Season 3", "第3季", "第 ３ 季", "第3期", "S03", "3rd Season", "第三季"):
+        other = dict(base, season_names={"3": "独立篇", "4": title})
+        assert run("白帆旅记 S03E02.mkv", [other]).action == "hold"
+        assert run("白帆旅记 S04E02.mkv", [other]).action == "hold"
+    for proper in ({}, {"3": "远行篇"}, {"0": "第三季", "3": ["第 3 季", "Season 3"]},
+                   {"3": "第三季", "4": "Season 4"}, {"3": None, "4": "另一个篇章"}):
+        other = dict(base, season_names=proper)
+        v = run("白帆旅记 第三季 - 02.mkv", [other], mp=mp)
+        assert (v.season, v.episodes) == (3, (2,)), (proper, v)
+    assert run("白帆旅记 S02E02.mkv", [item]).season == 2
+    assert run("白帆旅记 S00E02 OVA.mkv", [item]).season == 0
+    assert run("白帆旅记 第三季 - 02.mkv", [base], mp=mp).season == 3
+    assert run("白帆旅记 (2024) 第三季 - 02.mkv", [base], mp=mp).season == 3
+    assert run("白帆旅记 (2026) 第三季 - 02.mkv", [base], mp=mp).action == "hold"
+    path = "[组] 白帆旅记 第三季 - 02 [1080p].mkv"
+    rule = learn(path, [item], 72, 4, 2, mp=mp)
+    upcoming = path.replace("02", "03")
+    evidence = dict(mp=dict(mp, episodes=[3]), today="2026-12-29")
+    assert run(upcoming, [item], **evidence).action == "hold"
+    v = run(upcoming, [item], [rule], **evidence)
+    assert (v.season, v.episodes) == (4, (3,)), v
+    assert run(upcoming.replace("[组]", "[别组]"), [item], [rule], **evidence).action == "hold"
+
+
+def test_anime_ordinal_mismatch():
+    item = tv(73, "夜航信号", 2020, [2, 12, 12, 12, 12])
+    item["season_names"] = {str(s): f"Season {s}" for s in range(1, 5)}
+    for season, tag in ((2, "2nd Season"), (3, "3rd Season"), (4, "4th Season"), (2, "Season 2"), (2, "S2")):
+        for n in sorted({season, 1, 4, 8}):
+            path = f"[X] 夜航信号 {tag} - {n:02d} [1080p].mkv"
+            for episodes in ([], None, [n + 1], [n]):
+                mp = dict(kind="episode", media_id=73, season=n, episodes=episodes)
+                v = run(path, [item], mp=mp)
+                if n >= 2 and n != season and episodes == [n]:
+                    assert v.action == "hold", (path, mp, v)
+                else:
+                    assert (v.season, v.episodes) == (season, (n,)), (path, mp, v)
+            v = run(path, [item], mp=dict(kind="episode", media_id=73, season=n))
+            assert (v.season, v.episodes) == (season, (n,)), (path, v)
+    assert run("夜航信号 S02E01 Trailer.mkv", [item]).action == "hold"
 
 
 def test_anime_remembered_identity():

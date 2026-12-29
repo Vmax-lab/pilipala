@@ -194,8 +194,8 @@ _ID = re.compile(r"(?<![a-z])tmdb(?:id)?[ =_-]+(\d+)\b")
 _YEAR = re.compile(r"(?<![a-z0-9])((?:19|20)\d\d)(?![a-z0-9])")
 _DIGITS = "零一二三四五六七八九"
 _NUM = r"[\d零〇一二两三四五六七八九十百]+"
-_SEASON = re.compile(r"(?<![a-z0-9])s(?:eason)?[ ._-]*(\d{1,3})(?!\d)|第(" + _NUM +
-                     r")[季期]|(?<!\d)(\d{1,3})(?:st|nd|rd|th)[. _-]+season\b|(?<!\w)(\d{1,2})(?=x\d{1,3}\b)")
+_SEASON = re.compile(r"(?<![a-z0-9])s(?:eason)?[ ._-]*(\d{1,3})(?!\d)|第 *(" + _NUM +
+                     r") *[季期]|(?<!\d)(\d{1,3})(?:st|nd|rd|th)[. _-]+season\b|(?<!\w)(\d{1,2})(?=x\d{1,3}\b)")
 _SEASONS = re.compile(r"(?<![a-z0-9])s(\d{1,3})[-~]s(\d{1,3})(?!\d)")
 _BUNDLE = re.compile(_SEASONS.pattern + r"|\[\d+[-~]\d+[^]]*\]")
 _SEGMENT = re.compile(r"(?<![a-z0-9])(?:i{2,3}|iv|vi{0,3}|(?:the[ ._-]*)?final[ ._-]*season|(?:part|cour|pt)[. _-]*(?:\d+|[iv]+)"
@@ -216,11 +216,30 @@ def _number(text):
     return int("".join(str(_DIGITS.index(c)) for c in text))
 
 
+def _season_numbers(text):
+    return {_number(next(x for x in m.groups() if x)) for m in _SEASON.finditer(text)}
+
+
+def _check_season_names(candidate, season):
+    if not season:
+        return
+    for key, titles in (candidate.get("season_names") or {}).items():
+        actual = int(key)
+        if actual <= 0:
+            continue
+        if isinstance(titles, str):
+            titles = [titles]
+        for title in titles or ():
+            for named in _season_numbers(_normal(title or "")):
+                if actual != named and season in (actual, named):
+                    raise _Hold("TMDB 的季号和片名里的季号对不上，请选一次")
+
+
 def _season(text):
     directory, _, stem = text.rpartition("/")
     _require(not _BUNDLE.search(stem), "整季合集或范围不明确。")
     text = _BUNDLE.sub(" ", directory) + "/" + stem
-    numbers = {_number(next(x for x in m.groups() if x)) for m in _SEASON.finditer(text)}
+    numbers = _season_numbers(text)
     _require(len(numbers) <= 1, "文件与目录的季号冲突。")
     season = next(iter(numbers), None)
     for first, last in _SEASONS.findall(directory):
@@ -514,6 +533,7 @@ def _resolve(candidate, entry, release, text, season, memory, extension, pending
     if confirmed is not None:
         _require(not local or confirmed == (season, local), "季内号和发行号指向不同集。")
         return confirmed
+    _check_season_names(candidate, season)
     _require(not pending and not local and not _SEGMENT.search(text), "分段或并列编号缺少已核映射。")
     markers = _BUNDLE.sub("", text)
     if re.search(_SPECIAL, markers) or "特典" in markers.rpartition("/")[0]:
@@ -528,7 +548,8 @@ def _resolve(candidate, entry, release, text, season, memory, extension, pending
     continuous = season is None and any(int(k) > 1 for k in candidate["seasons"])
     if season is None:
         season = _continuous(candidate["seasons"], episodes)
-    if mp and _int(mp.get("season"), 2) and not continuous:
+    # A trailing release number can be returned as the season with no episode.
+    if mp and _int(mp.get("season"), 2) and not continuous and tuple(mp.get("episodes") or ()) == episodes:
         _require(mp["season"] == season, "整理器识别为后续季，季号不一致。")
     if mp and 16 not in candidate["genre_ids"]:
         _require(mp.get("season") in (None, season) and tuple(mp["episodes"]) == episodes,
