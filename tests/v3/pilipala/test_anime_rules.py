@@ -1047,6 +1047,69 @@ def test_anime_bilingual_names():
     assert run(path, [dict(item, names=item["names"][:2])]).action == "hold"
 
 
+def title_check_cases():
+    animation = tv(53, "云堤录", 2022, [0, 12], ["Cloud Bank"])
+    series = tv(54, "云堤录", 2022, [0, 12], genre=18)
+    return (
+        ("云堤录 真人版 S01E08 4K.mp4", animation, "真人版"),
+        ("云堤录 海上外传 第8集.mkv", animation, "海上外传"),
+        ("[组][云堤录 新航线][08][1080p].mkv", animation, "新航线"),
+        ("[组] Cloud Bank Deep Water - 08.mkv", animation, "Deep Water"),
+        ("云堤录 S01E08 [Live-Action].mkv", animation, "Live-Action"),
+        ("Drama/云堤录 - 08.mkv", animation, "Drama"),
+        ("云堤录 S01E08 动画版.mkv", series, "动画版"),
+        ("[Anime] 云堤录 第8集.mkv", series, "Anime"),
+        ("云堤录 S01E08 海上外传.mkv", animation, ""),
+        ("[组][云堤录][08][新航线].mkv", animation, ""),
+        ("[组] Cloud Bank - 08 Deep Water.mkv", animation, ""),
+        ("[新航线] 云堤录 (2022) 1080p WEB-DL H.264 AAC S01E08.mkv", animation, ""),
+        ("[组][云堤录 第一季 第8集 海上外传].mkv", animation, ""),
+        ("云堤录 真人剧 第8集.mp4", series, ""),
+        ("云堤录 Anime S01E08.mkv", animation, ""),
+    )
+
+
+def test_anime_unexplained_title():
+    for path, item, extra in title_check_cases():
+        mp = dict(kind="episode", media_id=item["media_id"], season=1, episodes=[8])
+        v = run(path, [item], mp=mp)
+        if extra:
+            assert v.action == "hold" and not v.dest, (path, v)
+            assert v.reason == f"片名里还有“{extra}”，请确认是不是这部", v
+        else:
+            root = "anime" if 16 in item["genre_ids"] else "series"
+            assert (v.action, v.root, v.season, v.episodes) == ("episode", root, 1, (8,)), (path, v)
+
+
+def test_anime_title_evidence_and_memory():
+    item = dated(tv(53, "云堤录", 2022, [0, 12]))
+    for prefix in ("云堤录 新航线", "[组][云堤录 新航线]", "云堤录 真人版"):
+        first = prefix + " S01E08.mkv"
+        following = prefix + " S01E09.mkv"
+        assert run(first, [item]).action == "hold"
+        assert rules["rememberable"](file(first), {first: dict(candidates=[item])})
+        rule = learn(first, [item], 53, 1, 8)
+        v = run(following, [item], [rule], today="2026-12-29")
+        assert (v.action, v.season, v.episodes) == ("episode", 1, (9,)), v
+        for other in ("云堤录 旧航线 S01E09.mkv", "云堤录 真人剧 S01E09.mkv", "[另一组]" + following):
+            assert run(other, [item], [rule], today="2026-12-29").action == "hold"
+        assert run(following, [item], [rule], today="2020-01-01").action == "hold"
+    for mark in ("真人剧", "真人劇", "Live Action", "live.action", "DRAMA"):
+        assert run(f"云堤录 S01E08 [{mark}].mkv", [item]).action == "hold"
+    assert run("云堤录 S01E08Drama.mkv", [item]).action == "hold"
+    assert run("云堤录 [字幕组] 新航线 S01E08.mkv", [item]).action == "hold"
+    assert run("[tmdbid=53 联合发布] 云堤录 第8集.mkv", [item]).episodes == (8,)
+    assert run("云堤录 新航线 S01E08 [NCOP].mkv", [item]).action == "hold"
+    assert run("云堤录 NCED_EP05.mkv", [item]).action == "extra"
+    assert run("云堤录 新航线/Season 1/08.mkv", [item]).action == "hold"
+    for field in ("names", "aliases"):
+        named = dict(item, **{field: ["海上新航线"]})
+        assert run("[组][海上新航线][08].mkv", [named]).episodes == (8,)
+        misleading = dict(item, **{field: ["云堤录 真人版"]})
+        assert run("云堤录 真人版 S01E08.mkv", [misleading]).reason == "片名里还有“真人版”，请确认是不是这部"
+    assert run("云堤录 S01E08 Dramatic Waves.mkv", [item]).episodes == (8,)
+
+
 def test_disc_directories_and_bonus_tags():
     for token in ("特典映像", "映像特典", "BD特典", "BD特典映像", "特典映像 1080p", "Bonus Video",
                   "ノンクレジットOP", "先行PV", "宣传片", "PV&CM", "PV集", "Preview", "片尾曲", "片头",

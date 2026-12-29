@@ -611,6 +611,38 @@ def _version(stem, text):
     return " ".join(filter(None, tags))
 
 
+_LIVE = re.compile(r"真人[版剧劇]|(?<![a-z])(?:live[. _-]*action|drama)(?![a-z0-9])")
+_ANIMATED = re.compile(r"动画版|動畫版|(?<![a-z])anime(?![a-z0-9])")
+_EDITION = re.compile(r"(?<![a-z0-9])(?:hdr(?:10)?|uhd|dv|dvd(?:rip)?|bdremux|remux|complete)(?![a-z0-9])"
+                      r"|全\d*集|年番|第" + _NUM + r"クール|[上下]半[部季]")
+
+
+def _check_title(path, stem, text, candidate, end):
+    # A type conflict counts even in a tag, alias, directory or episode title.
+    conflict = _LIVE if 16 in candidate.get("genre_ids", []) else _ANIMATED
+    extra = conflict.search(stem)
+    if not extra and end:
+        # Title matching preserves offsets. Ignore unrelated folders and bracketed metadata,
+        # but keep the rest of any field in which a title was masked.
+        original = _ID.sub(_blank, stem)
+
+        def title_field(m):
+            return _blank(m) if m[0] == original[m.start():m.end()] else m[0]
+
+        text = re.sub(r"[^/]+(?=/)", title_field, text)
+        text = re.sub(r"\[[^\[\]/]*\]", title_field, text)
+        prefix = _outside_episodes(text)[:end]
+        for marker in (_EDITION, _SEGMENT, _SEASON, _TECH, _NO_NUMBER, _SPECIAL, _LIVE, _ANIMATED):
+            prefix = re.sub(marker, _blank, prefix)
+        if _marker(prefix.rsplit("/", 1)[-1]):  # NCED_EP05 names a bonus for episode 5.
+            prefix = prefix[:prefix.rfind("/") + 1]
+        extra = re.search(r"[^\W\d_][^\W_]*(?:[. _-][^\W_]+)*", prefix)
+    if extra:
+        source = _fold_path(path.rsplit(".", 1)[0])
+        word = (source if len(source) == len(stem) else stem)[extra.start():extra.end()]
+        raise _Hold(f"片名里还有“{word}”，请确认是不是这部")
+
+
 def _video(path, stem, ext, entry, memory):
     override = entry.get("correction")
     if override is not None:
@@ -622,6 +654,16 @@ def _video(path, stem, ext, entry, memory):
     root, folder = _location(candidate, title)
     name = path.rsplit("/", 1)[-1]
     label = _purpose(text)
+    episode = kind == "episode" and not label and not (override and override["kind"] == "extra")
+    release = _release(stem, text) if episode else None
+    episode_mark = _EXPLICIT.search(text) or _CHAPTER.search(text)
+    known = override or (release and _in_scope(candidate, release, ext, memory))
+    if not known:
+        end = episode_mark.start() if episode_mark else None
+        if release and release.keys:
+            end = len(release.pattern[0])
+        # An arc retained from a catalog alias is already checked by _resolve.
+        _check_title(path, stem, text, candidate, None if pending else end)
     _require(not pending or not label or override, "别名带有未核实的分段和附加标记。")
     if label == "unresolved":
         _require(override and override["kind"] == "extra", "特典或附加内容的用途待核。")
@@ -639,7 +681,7 @@ def _video(path, stem, ext, entry, memory):
         label = label or "extras"
         return Verdict(path, "extra", "extra", mid, root, season, (), f"{folder}/{label}/{name}", label)
     leaf = text.rsplit("/", 1)[-1]
-    if not override and stem.rsplit("/", 1)[-1] == leaf:
+    if not known and stem.rsplit("/", 1)[-1] == leaf:
         _require(re.match(r"^[\W_]*(?:(?:ep?(?:isode)?|s(?:eason)?|ova|oad|sp|track)[. _-]*\d|第|\d)", _SEGMENT.sub(" ", leaf)),
                  "文件名未与节目目录的标题对应。")
     if kind == "movie":
@@ -650,11 +692,9 @@ def _video(path, stem, ext, entry, memory):
         _require(not override or (override.get("season") is None and not override.get("episodes")),
                  "电影不能指定季集。")
         return Verdict(path, kind, kind, mid, root, dest=f"{folder}/{title} - {name}")
-    episode_mark = _EXPLICIT.search(text) or _CHAPTER.search(text)
     prefix = text[:episode_mark.start()] if episode_mark else text
     _require(override or not re.search(r"剧场版|劇場版|\b(?:the[. _-]*)?movie\b", prefix),
              "剧场版须核对独立电影条目。")
-    release = _release(stem, text)
     if not override and season is None and not entry.get("group") and re.search(r"[\u3400-\u9fff]篇(?![\u3400-\u9fff])", stem):
         _require(_title_text(stem, {"title": title, "names": candidate.get("names", [])})[1] or
                  _remembered(memory, candidate, entry, release, ext),
