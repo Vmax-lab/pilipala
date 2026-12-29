@@ -212,7 +212,9 @@ class Pilipala(_PluginBase):
         subs = [(p, f) for p, f in incoming if f.type == 'file' and p.suffix.lower() in SUB]
         result = defaultdict(list)
         if subs:
-            history = [(Path(r[0]), Path(r[1]), None) for r in db.execute('SELECT coalesce(src,path),path FROM work')]
+            history = [(Path(r[0]), Path(r[1]), None) for r in db.execute("""
+                SELECT coalesce(i.original_src,w.src,w.path),w.path FROM work w
+                LEFT JOIN intake i ON i.dest=w.path AND i.status='done'""")]
             # Unapproved remote editions still make a subtitle match ambiguous.
             if full:
                 history.extend((path, path, None) for entries in self.cache.values()

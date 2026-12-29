@@ -42,6 +42,8 @@ def install(db):
     columns = {row[1] for row in db.execute('PRAGMA table_info(intake)')}
     if 'retry_since' not in columns:
         db.execute('ALTER TABLE intake ADD COLUMN retry_since REAL')
+    if 'original_src' not in columns:
+        db.execute('ALTER TABLE intake ADD COLUMN original_src TEXT')
     if 'followups' not in columns:
         db.execute('ALTER TABLE intake ADD COLUMN followups TEXT')
 
@@ -282,8 +284,9 @@ def _parents(app, cloud, root, dst, create_extra=False):
     return _listing(cloud, app.storage, parent)
 
 
-def _validate(app, cloud, src, stamp, root, dst):
+def _validate(app, cloud, src, stamp, root, dst, *, former=None):
     rows = _listing(cloud, app.storage, src.parent, incoming=True)
+    _require(former not in rows, '原名文件重新出现，请核对来源。')
     _require(src in rows and _stamp(rows[src]) == stamp and rows[src].type == 'file', '来件已经变化，请重新核对。')
     middle = src.with_name(dst.name)
     _require(not any(p != src and _key(p) == _key(middle) for p in rows), '源目录已存在改名后的文件。')
@@ -316,6 +319,7 @@ def _settle(app, db, cloud, key):
     size, _, fid = json.loads(row['stamp'])
     item = target.get(dst)
     if (row['confirmed'] != 1 or src in source or src.with_name(dst.name) in source or not item
+            or (row['original_src'] and Path(row['original_src']) in source)
             or item.type != 'file' or item.size != size or (fid and item.fileid != fid)
             or sum(_key(p.with_suffix('')) == _key(dst.with_suffix('')) for p in target) != 1):
         _hold(db, key, '移动结果未核实，禁止重提。')
@@ -360,9 +364,34 @@ def _hold(db, key, reason, *, retry=False):
             alert.hold(db, key)
 
 
+def _rename_source(app, db, cloud, row, source, package, dst):
+    """Alist.move ignores rename failure. Submit only a verified, same-name move."""
+    src = Path(row['src'])
+    middle = src.with_name(dst.name)
+    _require(app.enabled and cloud.rename(source, dst.name) is True, '改名未成功，未提交移动。')
+    rows = _listing(cloud, app.storage, src.parent, incoming=True)
+    _require(src not in rows and middle in rows and rows[middle].type == 'file'
+             and sum(_key(p) == _key(middle) for p in rows) == 1, '改名后未确认唯一来源。')
+    renamed = rows[middle]
+    stamp = _stamp(renamed)
+    revised = dict(package)
+    revised.pop(src)
+    revised[middle] = renamed
+    try:
+        updated = db.execute("""UPDATE intake SET original_src=coalesce(original_src,src),src=?,stamp=?,bundle=?
+                                WHERE id=? AND status='preview'""",
+                             (str(middle), stamp, _bundle(revised), row['id']))
+    except sqlite3.IntegrityError:
+        raise Hold('新名字已有记录，未提交移动。') from None
+    size, _, fid = json.loads(row['stamp'])
+    _require(updated.rowcount == 1 and renamed.size == size and renamed.modify_time
+             and (not fid or renamed.fileid == fid), '改名后文件信息不符，未提交移动。')
+    return middle, renamed, stamp, revised
+
+
 def _submit(app, db, cloud, row, plan, package, *, preview=False, memory=None, actor=None, current=(),
             followups=None):
-    """Reserve both names before preview. Only the moving state can perform a write."""
+    """Reserve both names before preview. Only the moving state can submit a move."""
     key, src = row['id'], Path(row['src'])
     root = _roots(app)[plan['root']]
     dst = root / plan['dest']
@@ -396,6 +425,16 @@ def _submit(app, db, cloud, row, plan, package, *, preview=False, memory=None, a
     if extra:
         _parents(app, cloud, root, dst, create_extra=True)
         source = _validate(app, cloud, src, row['stamp'], root, dst)
+    elif src.name != dst.name:
+        former = src
+        src, source, stamp, revised = _rename_source(app, db, cloud, row, source, package, dst)
+        body = _request(source, plan, root)
+        _preview(db, key, body, plan, dst)
+        _require(_versions(app, db, cloud, plan, current) == plan.get('versions', []),
+                 '已有版本发生变化，请重新核对。')
+        if top != former:
+            _require(_bundle(dict(_walk(app, cloud, top))) == _bundle(revised), '改名后同包来件已经变化。')
+        _validate(app, cloud, src, stamp, root, dst, former=former)
     _require(app.enabled and db.execute("""UPDATE intake SET status='moving',preview_id=NULL
              WHERE id=? AND status='preview' AND slot=?""", (key, slot)).rowcount == 1, '提交条件已变化。')
     if extra:
@@ -627,7 +666,7 @@ def _resume(app, db, cloud, packages, anchor_id=None):
 
 
 def _run(app, db, cloud):
-    # Only a durable moving intention can have caused a write. Recheck interrupted automatic previews.
+    # A preview can rename but never move. Re-observe the actual names after interruption.
     db.execute("""UPDATE intake SET status='waiting',slot=NULL,actual=NULL,preview_id=NULL
                   WHERE storage=? AND status='preview' AND actor IS NULL""", (app.storage,))
     interrupted = db.execute("SELECT id FROM intake WHERE status='preview' AND storage=?", (app.storage,)).fetchall()
@@ -638,6 +677,8 @@ def _run(app, db, cloud):
         _settle(app, db, cloud, row['id'])
         src = Path(row['src'])
         blocked.update((_key(src), _key(src.with_name(Path(row['dest']).name))))
+        if row['original_src']:
+            blocked.add(_key(row['original_src']))
     current = set()
     packages = _snapshot(app, cloud)
     _resume(app, db, cloud, packages)
@@ -746,6 +787,8 @@ def held(app):
             path = Path(row['src']).relative_to(app.inbox)
             items.append(dict(plan, **_review_marks(path, row['stamp'], entry, plan), id=row['id'], item_id=row['id'],
                               path=str(path), actual=row['actual'],
+                              original_path=str(Path(row['original_src']).relative_to(app.inbox))
+                              if row['original_src'] else None,
                               status=row['status'] if row['status'] in ('hold', 'retry') else 'uncertain',
                               reason=row['reason'] or '等待核实移动结果。', mp=entry.get('mp'),
                               candidates=entry.get('candidates', [])))

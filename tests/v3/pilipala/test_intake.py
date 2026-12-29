@@ -18,6 +18,7 @@ Verdict = namedtuple('Verdict', 'path action kind media_id root season episodes 
 SRC = '/in/pack/Demo.S00E07.mkv'
 REL = 'Demo (2024) [tmdbid=91]/Season 00/Demo S00E07.mkv'
 DST = '/lib/Anime/' + REL
+MID = str(Path(SRC).with_name(Path(DST).name))
 SHOW = dict(kind='episode', media_id=91, title='Demo', year=2024, genre_ids=[16], countries=['JP'],
             seasons={'0': {'7': 701}, '1': {'1': 101}})
 EXTRA = '/in/pack/Demo NCOP.mkv'
@@ -35,6 +36,7 @@ class Stock:
         self.alerts = []
         self.plan = DST
         self.moves = 0
+        self.renamed = {}
         self.fail = None
 
     def list(self, directory, refresh, strict):
@@ -47,16 +49,40 @@ class Stock:
                 children[key] = row if key == path else item(key, True)
         return list(children.values())
 
+    def rename(self, source, name):
+        target = str(Path(source.path).with_name(name))
+        assert target != source.path and target not in self.files
+        if self.fail == 'race':
+            self.files[target] = item(target, size=321)
+            return False
+        old = self.files.pop(source.path)
+        self.renamed[target] = source.path
+        self.files[target] = FileItem.model_validate(dict(old.model_dump(), path=target, name=name,
+                                                          basename=Path(name).stem, modify_time=99))
+        if self.fail == 'size':
+            self.files[target].size += 1
+        if self.fail == 'id':
+            self.files[target].fileid = 'changed'
+        if self.fail == 'power':
+            raise SystemExit
+        return True
+
     def manual(self, body):
         data = ManualTransferItem.model_validate(body)
-        assert data.fileitem.path == SRC and data.fileitem.storage == data.target_storage == 'remote'
+        source = data.fileitem.path
+        assert source in (SRC, MID) and source in self.files
+        assert data.fileitem.storage == data.target_storage == 'remote'
         assert data.target_path == '/lib/Anime' and data.season == 0 and data.episode_detail == '7'
         assert data.media_id == '91' and data.transfer_type == 'move' and not data.reorganize
         assert data.skip_success and data.scrape is False
         self.requests.append(data.preview)
-        reply = dict(source=SRC, source_storage='remote', target=self.plan, success=True,
+        reply = dict(source=source, source_storage='remote', target=self.plan, success=True,
                      season=0, episode=7, type='电视剧')
         if data.preview:
+            if source == MID and self.fail == 'repreview':
+                reply['target'] += '.wrong'
+            if source == MID and self.fail == 'changed_after':
+                self.files[MID].modify_time += 1
             if self.fail == 'source':
                 self.files[SRC].modify_time += 1
             if self.fail == 'skip':
@@ -64,18 +90,16 @@ class Stock:
             if self.fail == 'episode':
                 reply['episode'] = 1
         else:
+            assert source == MID and data.fileitem.modify_time == self.files[MID].modify_time
             self.moves += 1
             reply['state'] = 'completed'
             if self.fail == 'rename':
-                mid = str(Path(SRC).with_name(Path(DST).name))
-                self.files.pop(SRC)
-                self.files[mid] = item(mid)
                 raise TimeoutError
             if self.fail == 'accepted':
                 reply['state'] = 'accepted'
             else:
-                del self.files[SRC]
-                self.files[DST] = item(DST)
+                self.files.pop(source)
+                self.files[DST] = item(DST, size=999 if self.fail == 'overwritten' else 125, stamp=99)
         return dict(success=True, data=dict(items=[reply]))
 
     def create_folder(self, parent, name):
@@ -88,7 +112,7 @@ class Stock:
         self.moves += 1
         self.files.pop(EXTRA)
         key = str(path/name)
-        self.files[key] = item(key)
+        self.files[key] = item(key, size=333 if self.fail == 'extra_replaced' else 125)
         return self.files[key]
 
     def judge(self, files, evidence, memory):
@@ -141,10 +165,11 @@ def test_intake_stability_receipt_and_extra():
         intake.round(app)
         assert not cloud.requests
         intake.round(app)
-        assert cloud.requests == [True, False] and DST in cloud.files
+        assert cloud.requests == [True, True, False] and DST in cloud.files
         with closing(app.database()) as db:
             assert intake.publication(db, DST)['episode_ids'] == [701]
-            assert db.execute('SELECT src FROM work WHERE path=?', (DST,)).fetchone()[0] == SRC
+            assert db.execute('SELECT src FROM work WHERE path=?', (DST,)).fetchone()[0] == MID
+            assert db.execute('SELECT original_src FROM intake WHERE dest=?', (DST,)).fetchone()[0] == SRC
             db.execute("UPDATE work SET signature='published'")
         app.local(Path(DST)).parent.mkdir(parents=True)
         app.local(Path(DST)).touch()
@@ -296,6 +321,7 @@ def test_intake_host_anime_template_only_for_matching_request():
 
     with fixture() as (app, cloud), patch.object(intake, '_rules', return_value=rules):
         source = cloud.files[SRC]
+
         def event(kind, data):
             message = SimpleNamespace(event_data=data)
             if kind == ChainEventType.TransferRename:
@@ -303,13 +329,16 @@ def test_intake_host_anime_template_only_for_matching_request():
             return message
 
         def render(mid, root):
-            meta = MetaInfoPath(Path(SRC), force_video=True)
+            meta = MetaInfoPath(Path(source.path), force_video=True)
             media = MediaInfo(title='Demo', type=MediaType.TV, media_source=MediaSource.TMDB, media_id=mid)
             return transhandler.TransHandler.get_rename_path('stock.mkv', dict(__meta__=meta, __mediainfo__=media),
-                                                              root, SRC, source)
+                                                              root, source.path, source)
 
         rendered = []
+
         def manual(body):
+            nonlocal source
+            source = FileItem.model_validate(body['fileitem'])
             rendered.append(render('91', app.anime))
             assert render('92', app.anime) == app.anime/'stock.mkv'
             assert render('91', app.shows) == app.shows/'stock.mkv'
@@ -319,7 +348,7 @@ def test_intake_host_anime_template_only_for_matching_request():
             assert render('91', app.anime) == app.anime/'stock.mkv'
             intake.round(app)
             intake.round(app)
-            assert rendered == [Path(DST), Path(DST)], (rendered, intake.held(app))
+            assert rendered == [Path(DST)] * 3, (rendered, intake.held(app))
             assert cloud.moves == 1
             assert render('91', app.anime) == app.anime/'stock.mkv'
 
@@ -396,14 +425,14 @@ def test_intake_accepted_requires_a_matching_event_and_real_landing():
         cloud.fail = 'accepted'
         intake.round(app)
         intake.round(app)
-        cloud.files.pop(SRC)
-        cloud.files[DST] = item(DST)
+        confirmed_src = cloud.files.pop(MID)
+        cloud.files[DST] = item(DST, stamp=99)
         intake.round(app)
         assert not intake.publication(db, DST)
-        assert not intake.receipt(db, item(SRC, stamp=17), item(DST))
+        assert not intake.receipt(db, item(MID, stamp=17), item(DST))
         intake.round(app)
         assert not intake.publication(db, DST)
-        assert not intake.receipt(db, item(SRC), item(DST))
+        assert not intake.receipt(db, confirmed_src, item(DST))
         intake.round(app)
         assert intake.publication(db, DST)['episodes'] == [7] and cloud.moves == 1
 
@@ -419,7 +448,7 @@ def test_intake_same_round_two_editions_not_late():
             expected[name] = DST.replace('.mkv', ' - '+tag+'.mkv')
         def manual(body):
             source = body['fileitem']['path']
-            target = expected[source]
+            target = expected[cloud.renamed.get(source, source)]
             reply = dict(source=source, source_storage='remote', target=target, success=True,
                          season=0, episode=7, type='电视剧')
             if not body['preview']:
@@ -460,7 +489,7 @@ def test_intake_conflicting_status_beats_racing_success_event():
             def conflicting(body):
                 reply = cloud.manual(body)
                 if not body['preview']:
-                    intake.receipt(db, item(SRC), item(DST))
+                    intake.receipt(db, item(MID, stamp=99), item(DST))
                     row = reply['data']['items'][0]
                     if mode == 'target':
                         row['target'] = DST+'.wrong'
@@ -524,9 +553,10 @@ def test_intake_movie_and_ordinary_show_preserve_stock_names():
 
             def manual(body):
                 request = ManualTransferItem.model_validate(body)
-                assert request.target_path == str(root) and request.fileitem.path == source
+                current = request.fileitem.path
+                assert request.target_path == str(root) and cloud.renamed.get(current, current) == source
                 assert request.type_name == ('电影' if movie else '电视剧')
-                reply = dict(source=source, source_storage='remote', source_item=body['fileitem'], target=dest,
+                reply = dict(source=current, source_storage='remote', source_item=body['fileitem'], target=dest,
                              type=request.type_name, title='Demo (2024)', success=True)
                 if movie:
                     assert 'season' not in body and 'episode_detail' not in body
@@ -534,7 +564,7 @@ def test_intake_movie_and_ordinary_show_preserve_stock_names():
                     assert request.season == 1 and request.episode_detail == '1'
                     reply.update(season=1, episode=1)
                 if not request.preview:
-                    del cloud.files[source]
+                    del cloud.files[current]
                     cloud.files[dest] = item(dest)
                     reply['state'] = 'completed'
                 return dict(success=True, data=dict(items=[reply]))
@@ -670,7 +700,7 @@ def test_intake_restart_unsubmitted_automatic_preview_only():
         intake.round(app)
         db.execute("UPDATE intake SET status='preview',slot='temporary'")
         intake.round(app)
-        assert cloud.moves == 1 and cloud.requests == [True, False]
+        assert cloud.moves == 1 and cloud.requests == [True, True, False]
         assert not intake.held(app) and not db.execute('SELECT * FROM transfer_alert').fetchone()
 
 
@@ -765,14 +795,15 @@ def test_intake_site_template_adopted_only_after_validated_double_preview():
                 }.get(fail, target)
                 if fail == 'changed' and len(cloud.requests) > 1:
                     destination = target.replace('Pilot', 'Changed')
-                reply = dict(source=source, source_storage='remote', source_item=body['fileitem'], target=destination,
+                current = body['fileitem']['path']
+                reply = dict(source=current, source_storage='remote', source_item=body['fileitem'], target=destination,
                              type='电视剧', title='Other (2024)' if fail == 'title' else 'Demo (2024)',
                              season=2 if fail == 'season' else 1, episode=1, success=True)
                 if fail == 'media_id':
                     reply['media_id'] = '99'
                 if not body['preview']:
                     cloud.moves += 1
-                    del cloud.files[source]
+                    del cloud.files[current]
                     cloud.files[destination] = item(destination)
                     reply['state'] = 'completed'
                 return dict(success=True, data=dict(items=[reply]))
@@ -782,7 +813,7 @@ def test_intake_site_template_adopted_only_after_validated_double_preview():
             if fail:
                 assert not cloud.moves and intake.held(app) and source in cloud.files, fail
             else:
-                assert cloud.requests == [True, True, False] and target in cloud.files, intake.held(app)
+                assert cloud.requests == [True, True, True, False] and target in cloud.files, intake.held(app)
                 with closing(app.database()) as db:
                     assert intake.publication(db, target)['episode_ids'] == [101]
 
@@ -917,7 +948,7 @@ def test_intake_remember_season_resumes_after_confirmed_event_not_while_accepted
         intake.round(app)
         assert cloud.commits == [5]
         dst, = db.execute("SELECT dest FROM intake WHERE status='uncertain'").fetchone()
-        src = cloud.files.pop(cloud.name(29))
+        src = cloud.files.pop(str(Path(cloud.name(29)).with_name(Path(dst).name)))
         cloud.files[dst] = item(dst)
         intake.receipt(db, src, cloud.files[dst])
         intake.round(app)
@@ -929,3 +960,83 @@ def test_intake_remember_season_resumes_after_confirmed_event_not_while_accepted
         intake.round(app)
         intake.round(app)
         assert cloud.commits[-1] == 8 and cloud.name(31) in cloud.files
+
+
+def test_intake_rename_refusal_never_moves_a_racing_neighbor():
+    with fixture() as (app, cloud):
+        cloud.fail = 'race'
+        intake.round(app)
+        intake.round(app)
+        assert not cloud.moves and cloud.requests == [True]
+        assert set(cloud.files) == {SRC, MID} and cloud.files[MID].size == 321
+        assert intake.held(app)[0]['status'] == 'hold'
+
+
+def test_intake_relisted_source_and_second_preview_protect_renamed_file():
+    for failure in ('size', 'id', 'changed_after', 'repreview'):
+        with fixture() as (app, cloud):
+            cloud.fail = failure
+            if failure == 'id':
+                cloud.files[SRC].fileid = 'original'
+            intake.round(app)
+            intake.round(app)
+            assert not cloud.moves and set(cloud.files) == {MID}, failure
+            row, = intake.held(app)
+            assert row['path'] == MID[4:] and row['original_path'] == SRC[4:], row
+            assert all(cloud.requests) and len(cloud.requests) == (1 if failure in ('size', 'id') else 2)
+
+
+def test_intake_power_loss_before_rename_receipt_reobserves_new_name():
+    with fixture() as (app, cloud):
+        cloud.fail = 'power'
+        intake.round(app)
+        try:
+            intake.round(app)
+        except SystemExit:
+            pass
+        assert set(cloud.files) == {MID} and not cloud.moves
+        app.init_plugin({'enabled': True})
+        cloud.fail = None
+        intake.round(app)
+        assert not cloud.moves
+        intake.round(app)
+        assert cloud.moves == 1 and DST in cloud.files and len(cloud.renamed) == 1
+
+
+def test_intake_replaced_during_move_never_publishes():
+    with fixture() as (app, cloud), closing(app.database()) as db:
+        cloud.fail = 'overwritten'
+        intake.round(app)
+        intake.round(app)
+        intake.round(app)
+        assert cloud.moves == 1 and not intake.publication(db, DST) and not app.jelly.called
+        assert intake.held(app)[0]['status'] == 'uncertain'
+
+
+def test_intake_extra_different_object_during_move_stays_unpublished():
+    with fixture() as (app, cloud), closing(app.database()) as db:
+        intake.round(app)
+        intake.round(app)
+        db.execute("UPDATE work SET signature='published'")
+        app.local(Path(DST)).parent.mkdir(parents=True)
+        app.local(Path(DST)).touch()
+        cloud.fail = 'extra_replaced'
+        cloud.files[EXTRA] = item(EXTRA)
+        intake.round(app)
+        intake.round(app)
+        intake.round(app)
+        dest = Path(DST).parents[1]/'featurettes'/Path(EXTRA).name
+        assert cloud.moves == 2 and not app.local(dest).exists() and not app.jelly.called
+        assert intake.held(app)[0]['status'] == 'uncertain'
+
+
+def test_intake_subtitle_after_rename_keeps_release_name():
+    with fixture() as (app, cloud), closing(app.database()) as db:
+        intake.round(app)
+        intake.round(app)
+        sub = Path(SRC).with_suffix('.ass')
+        with patch.object(app, 'entries', return_value={sub: item(str(sub))}), \
+             patch.object(plugin, 'list_transfer_history', return_value=SimpleNamespace(total=0, items=[])), \
+             patch.object(plugin, 'episode', side_effect=AssertionError('expected exact release')):
+            matches = app.assignments(db, db.execute('SELECT * FROM work').fetchall(), False)
+        assert matches[Path(DST)][0][0] == sub
