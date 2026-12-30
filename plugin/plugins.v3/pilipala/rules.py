@@ -165,10 +165,9 @@ def _title_text(stem, candidate):
             patterns.append(r"\s+".join(map(re.escape, name.split())))
             patterns.append(r"(?:[^\w/]|_)*".join(parts))
     spans = {}
-    pending = False
+    pending = []
 
     def mark(match):
-        nonlocal pending
         spans[match.span()] = " ".join(match[0].split()) in exact
         found = list(tokens.finditer(match[0]))
         words = tuple(part[0] for part in found)
@@ -178,7 +177,7 @@ def _title_text(stem, candidate):
                 if words[:cut] in roots or complete(words[:cut]):
                     start = found[cut].start()
                     if not _SEASON.fullmatch(match[0][start:found[-1].end()]):
-                        pending = True
+                        pending.append((match.start() + start, match.start() + found[-1].end()))
                     return " " * start + match[0][start:]
         return _blank(match)
 
@@ -281,6 +280,31 @@ def search_year(stem, title):
     return int(years.pop()) if len(years) == 1 else None
 
 
+def _named_arc(candidate, text, spans, season, mp):
+    """An alias may add an arc. Require its full season name and an independent SxxExx on the file."""
+    leaf = text.rsplit("/", 1)[-1]
+    code = re.search(r"(?<![a-z0-9])s(\d{1,3})e(\d{1,4})(?![a-z0-9])", leaf)
+    if (not season or not code or int(code[1]) != season or 16 not in candidate.get("genre_ids", ())
+            or not mp or mp.get("season") != season or tuple(mp.get("episodes") or ()) != (int(code[2]),)):
+        return
+
+    def words(name):
+        return re.sub(r"[. _-]+", " ", _normal(name)).strip()
+
+    aliases = defaultdict(set)
+    for key, labels in (candidate.get("season_names") or {}).items():
+        for label in [labels] if isinstance(labels, str) else labels or ():
+            if label:
+                aliases[words(label)].add(key)
+    for start, end in spans:
+        arc = words(text[start:end])
+        if (not re.fullmatch(r"[^\W\d_]+(?: [^\W\d_]+)*", arc) or aliases[arc] != {str(season)}
+                or _SEGMENT.search(arc) or re.search(_SPECIAL, arc) or _purpose(arc)):
+            return
+        text = text[:start] + " " * (end-start) + text[end:]
+    return text
+
+
 def _candidates(stem, entry, override):
     _require(not entry.get("retry"), "上游资料未取全，请稍后重试。")
     tags = set(map(int, _ID.findall(stem)))
@@ -294,12 +318,16 @@ def _candidates(stem, entry, override):
             continue
         text = _ID.sub(_blank, text)
         season = _season(text)
+        if pending and not override:
+            verified = _named_arc(candidate, text, pending, season, entry.get("mp"))
+            if verified is not None:
+                text, pending = verified, []
         years = set(map(int, _YEAR.findall(_outside_episodes(text))))
         allowed = {candidate["year"], candidate.get("season_years", {}).get(str(season))}
         # The complete catalog title may contain a number that the host parsed as a year.
         if years - allowed or (not override and entry.get("search_year") and entry["search_year"] not in years):
             continue
-        found.append((candidate, text, season, pending))
+        found.append((candidate, text, season, bool(pending)))
     return found
 
 

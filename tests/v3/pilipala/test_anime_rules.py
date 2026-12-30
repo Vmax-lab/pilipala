@@ -1124,3 +1124,32 @@ def test_disc_directories_and_bonus_tags():
     for title in ("特典はいりません", "The Trailer Park", "PVを撮る", "片尾曲之谜", "My Preview Story"):
         assert run(f"[BDMV] 云灯环线 S01E03 {title}.mkv").episodes == (3,)
     assert run("云灯环线 S00E07 OVA.mkv").episodes == (7,)
+
+
+def test_anime_named_arc_needs_unique_season_and_explicit_episode():
+    arcs = ["North Tide", "Glass Island", "Amber Rain", "Harbor Night"]
+    show = tv(898, "云岸航记", 2018, [1, 6, 7, 8, 9, 10], ["Cloud Voyage - " + arc for arc in arcs])
+    show["names"] = ["Cloud Voyage"]
+    show["season_names"] = {str(n): ["航程", arc.upper()] for n, arc in enumerate(arcs, 2)}
+    for n, arc in enumerate(arcs, 2):
+        name = "Cloud Voyage - " + arc
+        path = f"{name}/{name}.S{n:02}E02.1080p.BDrip.x265.mkv"
+        mp = dict(kind="episode", media_id=898, season=n, episodes=[2])
+        row = run(path, [show], mp=mp)
+        assert (row.action, row.season, row.episodes) == ("episode", n, (2,)), row
+        for bad in (None, dict(mp, season=1), dict(mp, episodes=[3]), dict(mp, media_id=897)):
+            assert run(path, [show], mp=bad).action == "hold"
+        for wrong in (path.replace(f"S{n:02}E02", "S01E02"), path.replace(f"S{n:02}E02", "02"),
+                      path.replace(f"S{n:02}E02", "S00E01"), path.replace(".S0", ".Unknown.S0"),
+                      path.replace(".S0", ".Part.2.S0"), path.replace(".S0", ".OVA.S0"),
+                      path.replace(".S0", ".真人版.S0"), path.replace("E02", "E02 [08]"),
+                      path.replace("E02", "E72")):
+            assert run(wrong, [show], mp=mp).action == "hold", wrong
+        for names in ({}, {"1": arc}, {str(n): [arc, "第1季"]}, {"0": arc, str(n): arc},
+                      {"1": arc, str(n): arc}, {str(n): [arc + " Extra"]}):
+            assert run(path, [dict(show, season_names=names)], mp=mp).action == "hold", names
+    first = "Cloud Voyage.S01E01.mkv"
+    old = tv(899, "Cloud Voyage", 1997, [0, 3])
+    mp = dict(kind="episode", media_id=898, season=1, episodes=[1])
+    assert run(first, [show, old], mp=mp).action == "hold"
+    assert run("Cloud Voyage (2018)/" + first, [show, old], mp=mp).media_id == 898
