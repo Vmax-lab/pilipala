@@ -4,7 +4,7 @@ import json
 import os
 import re
 import sqlite3
-from collections import defaultdict
+from collections import Counter, defaultdict
 from contextlib import closing
 from http.client import HTTPConnection
 from pathlib import Path
@@ -54,9 +54,14 @@ RELEASE = re.compile(
     r'(?![a-z0-9])', re.I)
 
 
-def target(sub, history):
+def release_stems(history):
+    return {p.stem for src, dst, _ in history for p in (src, dst)}
+
+
+def target(sub, history, stem=None):
     """Do not use a weaker match to break a tie between releases."""
-    stem = base(sub)
+    if stem is None:
+        stem = base(sub, release_stems(history))
     hits = {dst for src, dst, _ in history if src.parent == sub.parent and stem == src.stem}
     if not hits:
         hits = {dst for src, dst, _ in history if stem in (src.stem, dst.stem)}
@@ -76,14 +81,14 @@ def target(sub, history):
             hits.clear()
     if len(hits) == 1:
         return hits.pop()
-    logger.warning("字幕未匹配到唯一版本，保留原件")
+    logger.warning(f'字幕未匹配到唯一版本，保留原件 {sub.name}')
 
 
 class Pilipala(_PluginBase):
     plugin_name = '本地直放库'
     plugin_desc = '预览电影、剧集和番剧，核对整理落点，在本地生成 STRM、字幕和图文，通知 Jellyfin 并预读新片。'
     plugin_icon = 'scraper.svg'
-    plugin_version = '1.2.0'
+    plugin_version = '1.2.1'
     plugin_author = 'pilipala'
     plugin_config_prefix = 'pilipala_'
     supports_storage_instances = True
@@ -228,8 +233,12 @@ class Pilipala(_PluginBase):
                 if page * 200 >= rows.total:
                     break
                 page += 1
+            stems = release_stems(history)
             for path, item in subs:
-                result[target(path, history)].append((path, item))
+                stem = base(path, stems)
+                dest = target(path, history, stem)
+                if dest:
+                    result[dest].append((path, item, stem))
         return result
 
     def local(self, path):
@@ -253,7 +262,20 @@ class Pilipala(_PluginBase):
     def strm(self, path):
         return (self.prefix + quote(str(path.relative_to(self.movies.parent)))).encode()
 
-    def publish(self, db, row, tracks):
+    def folder_tracks(self, folder):
+        versions = Counter(p.stem for p, f in folder.items() if f.type == 'file' and self.video(p))
+        tracks = defaultdict(list)
+        for p, f in folder.items():
+            if f.type != 'file' or p.suffix.lower() not in SUB:
+                continue
+            stem = base(p, versions)
+            if versions[stem] == 1:
+                tracks[stem].append((p, f, stem))
+            else:
+                logger.warning(f'字幕未匹配到唯一版本，保留原件 {p.name}')
+        return versions, tracks
+
+    def publish(self, db, row, tracks, folders=None):
         path = Path(row['path'])
         local = self.local(path)
         # OpenList caches each parent separately, including a newly created season.
@@ -268,7 +290,12 @@ class Pilipala(_PluginBase):
                 names = json.dumps(sorted(p.name for p in folder), ensure_ascii=False)
                 self.systemmessage.put(f'未核实目标 {path.name}，实际目录 {names}', level='warning')
             raise FileNotFoundError
-        if sum(self.video(p) and p.stem == path.stem for p in folder) != 1:
+        if folders is None:
+            folders = {}
+        if path.parent not in folders:
+            folders[path.parent] = self.folder_tracks(folder)
+        versions, sidecars = folders[path.parent]
+        if versions[path.stem] != 1:
             raise FileExistsError
         anime = path.is_relative_to(self.anime)
         show = None
@@ -279,7 +306,7 @@ class Pilipala(_PluginBase):
         if anime and (not fact or len(path.relative_to(self.anime).parts) != 3):
             raise ValueError
         local.parent.mkdir(parents=True, exist_ok=True)
-        tracks.extend((p, f) for p, f in folder.items() if p.suffix.lower() in SUB and base(p) == path.stem)
+        tracks.extend(sidecars[path.stem])
         if anime:
             # The first scan must see this version's verified NFO and sidecars.
             if not metadata(local, show, self.state, link, fact):
@@ -403,11 +430,12 @@ class Pilipala(_PluginBase):
                     self.scan(db)
                 jobs = db.execute('SELECT * FROM work WHERE due<=?', (int(time()),)).fetchall()
                 tracks = self.assignments(db, jobs, full)
+                folders = {}
                 for row in jobs:
                     if not self.enabled:
                         return
                     try:
-                        self.publish(db, row, tracks[Path(row['path'])])
+                        self.publish(db, row, tracks[Path(row['path'])], folders)
                     except (FileNotFoundError, FileExistsError, ValueError) as error:
                         logger.warning(f'目标未就绪，保留待办 {Path(row["path"]).name} ({type(error).__name__})')
                         delay = 300 if not row['misses'] else 1800

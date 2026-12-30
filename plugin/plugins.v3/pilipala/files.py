@@ -18,14 +18,20 @@ from app.sdk.logging import logger
 SUB = {'.srt', '.ass', '.ssa', '.vtt'}
 LIMIT = 8 * 1024 * 1024
 TRACKS = 'CREATE TABLE IF NOT EXISTS tracks(path TEXT PRIMARY KEY, size INTEGER, mtime REAL, sha TEXT)'
+CHINESE = r'(?:ch[st]|[st]c(?:jp)?|jp[st]c|gb|big5)'
 LABEL = re.compile(
-    r'(?:[. _-](?:zh(?:-cn|-tw|-hans|-hant)?|chs|cht|hans|hant|chi|zho|en|eng|jp|jpn|ja|ko|kor|und|'
-    r'ch[st][&+](?:eng|jpn?)|简中|繁中|简日|繁日|简体|繁体|簡中|簡日|中日|'
-    r'bilingual|双语|中英双语|中英|default|forced|foreign|sdh|[0-9a-f]{8}))+$', re.I)
+    rf'[. _-](?:{CHINESE}(?:[&+](?:eng|jpn?))?|(?:eng|jpn?)[&+]{CHINESE}|'
+    r'zh(?:-cn|-tw|-hans|-hant)?|hans|hant|chi|zho|en|eng|jp|jpn|ja|ko|kor|und|'
+    r'简中|繁中|简日|繁日|简体|繁体|簡中|簡日|中日|[简繁]体中文|[簡繁]體中文|'
+    r'bilingual|双语|中英双语|中英|default|forced|foreign|sdh|[0-9a-f]{8})$', re.I)
 
 
-def base(path):
-    return LABEL.sub('', path.stem)
+def base(path, videos=()):
+    """Prefer a complete release name, even when it ends in a label such as TC."""
+    stem = path.stem
+    while stem not in videos and (match := LABEL.search(stem)):
+        stem = stem[:match.start()]
+    return stem
 
 
 def digest(data):
@@ -107,13 +113,15 @@ def profile(path, text):
     return track_info(path, text)[:4]
 
 
-def track_info(path, text):
+def track_info(path, text, stem=None):
     langs = languages(path, text)
-    flags = set(re.split(r'[. _&+-]', path.stem[len(base(path)):].casefold()))
+    flags = set(re.split(r'[. _&+-]', path.stem[len(stem or base(path)):].casefold()))
     forced = bool({'forced', 'foreign'} & flags)
     dual = 'zh' in langs and len(langs) > 1
-    simplified = bool({'chs', 'hans', 'cn', '简体', '简中', '简日', '簡中', '簡日'} & flags)
-    traditional = bool({'cht', 'hant', 'tw', '繁体', '繁中', '繁日'} & flags)
+    simplified = bool({'chs', 'hans', 'cn', 'sc', 'gb', 'jpsc', 'scjp', '简体', '简中', '简日',
+                       '簡中', '簡日', '简体中文', '簡體中文'} & flags)
+    traditional = bool({'cht', 'hant', 'tw', 'tc', 'big5', 'jptc', 'tcjp', '繁体', '繁中', '繁日',
+                        '繁体中文', '繁體中文'} & flags)
     label = ''
     if 'zh' in langs and simplified != traditional:
         label = ('简' if simplified else '繁') + ('日' if 'ja' in langs else '中')
@@ -142,8 +150,10 @@ def subtitles(video, items, storage, db):
     known, preferred, pending = {}, False, []
     # Two source bytes may become three UTF-8 bytes. Keep the download cap unchanged.
     local_limit = LIMIT * 3 // 2 + len(BOM_UTF8)
-    for file in video.parent.iterdir():
-        if (file.suffix.lower() in SUB and base(file) == video.stem
+    siblings = list(video.parent.iterdir())
+    videos = {f.stem for f in siblings if f.suffix.lower() == '.strm'} | {video.stem}
+    for file in siblings:
+        if (file.suffix.lower() in SUB and base(file, videos) == video.stem
                 and not file.is_symlink() and file.stat().st_size <= local_limit):
             data, _ = subtitle(file.read_bytes())
             known[digest(data)] = file
@@ -153,7 +163,7 @@ def subtitles(video, items, storage, db):
         return sorted(known)
     # Sort candidate tracks without keeping every payload in memory.
     with TemporaryFile() as spool:
-        for path, item in items:
+        for path, item, *stem in items:
             if not 0 < (item.size or 0) <= LIMIT:
                 continue
             key = str(path), item.size, item.modify_time
@@ -161,7 +171,7 @@ def subtitles(video, items, storage, db):
             if saved and saved[0] in known:
                 continue
             data, text = subtitle(fetch_small(storage, item), path)
-            lang, dual, forced, sdh, label = track_info(path, text)
+            lang, dual, forced, sdh, label = track_info(path, text, *stem)
             pending.append((not dual, forced, label != '简日', path.suffix.lower() != '.ass', path,
                             key, lang, sdh, label, spool.tell(), len(data)))
             spool.write(data)
