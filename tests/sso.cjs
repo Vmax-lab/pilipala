@@ -20,12 +20,17 @@ async function run({ native, frame, user, mode = 'auto', search = '', finish = '
     const window = { ApiClient: api, addEventListener() {} };
     window.top = frame ? {} : window;
     if (native) window.NativeShell = { AppHost: {} };
+    const disclaimer = {
+        children: [],
+        prepend(node) { this.children.unshift(node); calls.push('notice'); },
+        before(node) { this.previousElementSibling = node; calls.push('notice'); }
+    };
     const listeners = {};
     const document = {
         addEventListener(type, handler) { listeners[type] = handler; },
         currentScript: { dataset: { auto: mode, finish } },
-        querySelector: () => ({ prepend: () => calls.push('notice') }),
-        createElement: () => ({ setAttribute() {} }),
+        querySelector: selector => selector === '.loginDisclaimer' ? disclaimer : null,
+        createElement: () => ({ setAttribute(name, value) { this[name] = value; } }),
         body: { prepend: () => calls.push('notice') }
     };
     const sessionStorage = {
@@ -42,7 +47,7 @@ async function run({ native, frame, user, mode = 'auto', search = '', finish = '
     };
     await runInNewContext(script, { window, location, document, fetch, sessionStorage,
         URLSearchParams, AbortSignal, setTimeout, clearTimeout, Date });
-    return { calls, hash: location.hash, click: listeners.click };
+    return { calls, hash: location.hash, click: listeners.click, disclaimer };
 }
 
 (async () => {
@@ -54,6 +59,15 @@ async function run({ native, frame, user, mode = 'auto', search = '', finish = '
     const link = { target: '_blank' };
     click({ target: { closest: selector => selector === '.loginDisclaimer a[href="/sso/login"]' ? link : null } });
     assert.equal(link.target, '_self');
+
+    const { disclaimer } = await run({ search: '?password=1&reason=denied' });
+    // Jellyfin fills in the disclaimer asynchronously, replacing all its children.
+    disclaimer.children.length = 0;
+    const notice = disclaimer.previousElementSibling;
+    assert.ok(notice, 'The denial must survive a disclaimer refresh');
+    assert.equal(notice.className, 'sso-notice');
+    assert.equal(notice.role, 'alert');
+    assert.equal(notice.textContent, '当前账号没有观看资格。');
 
     const marks = {};
     assert.deepEqual((await run({ marks })).calls, ['/sso/login']);

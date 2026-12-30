@@ -13,8 +13,11 @@
     const notice = text => {
         const message = document.createElement('p');
         message.setAttribute('role', 'alert');
+        message.className = 'sso-notice';
         message.textContent = text;
-        (document.querySelector('.loginDisclaimer') || document.body).prepend(message);
+        const disclaimer = document.querySelector('.loginDisclaimer');
+        if (disclaimer) disclaimer.before(message);
+        else document.body.prepend(message);
     };
     async function post(action, data) {
         const response = await fetch('/sso/' + action, {
