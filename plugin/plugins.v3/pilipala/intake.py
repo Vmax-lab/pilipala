@@ -238,7 +238,9 @@ def _library_plan(app, path, lookup):
         number, first, last = matches[0].groups()
         season = int(number)
         episodes = [int(first)] + ([int(last)] if last else [])
-        _require(parts[1] == f'Season {season:02}' and episodes[0] > 0 and
+        # Imported shows use 'Season 1'. Verified anime metadata requires two digits.
+        folders = {f'Season {season:02}'} | (set() if root == 'anime' else {f'Season {season}'})
+        _require(parts[1] in folders and episodes[0] > 0 and
                  (not last or episodes[1] == episodes[0]+1) and
                  not re.match(r'(?i)[ ._-]+E?\d{1,3}\b', path.stem[matches[0].end():]),
                  '请核对季目录和集号。')

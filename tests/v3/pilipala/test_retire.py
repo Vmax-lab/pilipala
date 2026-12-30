@@ -251,6 +251,16 @@ def test_release_quick_refresh_three_roots_then_only_new_folder_and_rename():
         assert not t.local(later).exists() and t.local(changed).exists()
 
 
+def test_release_manual_show_accepts_the_imported_season_folder_name():
+    with library(count=1) as t, patch.object(plugin.intake.facts, 'by_id', return_value={
+            'media_id': 93, 'kind': 'episode', 'seasons': {'1': {'2': 102}}}):
+        t.app.reconcile()
+        added = '/media/Shows/Plain [tmdbid=93]/Season 1/Plain S01E02.mp4'
+        t.remote.files[Path(added)] = 42
+        t.app.quick()
+        assert t.local(added).exists()
+
+
 def test_release_manual_validated_unknown_held_extra_ignored_no_cloud_changes():
     with library() as t, closing(t.app.database()) as db:
         sample = '/media/anime/Sample [tmdbid=91]/Season 01/Sample S01E01.mkv'
