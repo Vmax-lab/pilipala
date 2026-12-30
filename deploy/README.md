@@ -13,7 +13,7 @@
 
 后三个容器使用宿主网络。只把 9002 接到媒体域名。管理页面还会代理 API，不能对普通观看者开放。用 `netstat -lnt` 检查回环端口及 IPv6，另从非管理网段验证管理端口不可达。未完成首次设置及权限核对前不对公众开放。
 
-1. 代码目录应只含公开文件，让容器进程能读取 `gateway/` 和 `plugin/`。把 [media.env.example](media.env.example)、[network.xml.example](network.xml.example)、[plugin.json.example](plugin.json.example) 复制到仓库外的 `/etc/pilipala/`，分别命名为 `media.env`、`network.xml`、`pilipala.json`。目录由 root 持有，0700。环境文件只放可信、无空白的字面值，每行一项，版本各一次，sh 会加载它。时区由 `TZ` 决定，默认 `Asia/Shanghai`。影片资料站不能直连时填 `PROXY_HOST`，只有 MoviePilot 使用。
+1. 代码目录应只含公开文件，让容器进程能读取 `gateway/` 和 `plugin/`。把 [media.env.example](media.env.example)、[network.xml.example](network.xml.example)、[plugin.json.example](plugin.json.example) 复制到仓库外的 `/etc/pilipala/`，分别命名为 `media.env`、`network.xml`、`pilipala.json`。目录由 root 持有，0700。sh 会加载环境文件，只写可信的字面值，每行一项，版本各一次。值中不留空白，只有可选的 [`CDN_ALSO`](../gateway/ROUTES.md#下载域名) 可以用单引号括起空格分隔的完整域名。时区由 `TZ` 决定，默认 `Asia/Shanghai`。影片资料站不能直连时填 `PROXY_HOST`，只有 MoviePilot 使用。
 2. `media.env`、`media-alert.url` 和 `moviepilot.token` 由 root 持有，0600。后两个文件分别只放一行 HTTPS 文本告警地址和 MoviePilot 的固定 API 密钥，不带引号。后者与本次初始化选定的 `moviepilot.api_key` 相同，长度 16 到 256 位，只用英文字母、数字和 `._~-`。`network.xml` 只需 Jellyfin 可读。`pilipala.json` 给 MoviePilot 的 UID 只读，0600。两个单文件均按只读方式挂载，首次配置期间若在宿主原子替换文件，要重建对应容器使挂载生效。
 3. `MEDIA_ROOT` 必须是仓库外、独立、可信、同一文件系统上的实际目录。预建表中的五个子目录和 `jellyfin/config`，避开旧库，禁止软链、嵌套挂载和外部数据库。除 OpenList 以外的数据目录按 `MEDIA_UID:MEDIA_GID` 分配，支持硬链接。`library` 由 MoviePilot 单写，其他两个服务只读同一目录。Compose 不自动创建缺失的库根。先核对 [网关配置和播放抽查](../README.md#播放抽查) 与 [入库手册](../plugin/README.md)。按样例保持 `OPENLIST_ORIGIN=http://127.0.0.1:5244`，确认 `STRM_PREFIX` 是电影、剧集和番剧共同父目录在 9003 下的地址。
    接管已有 OpenList 时，先停原实例并冷备。将 `OPENLIST_DATA` 设为它的绝对数据目录，与 `MEDIA_ROOT` 同盘。省略时用 `MEDIA_ROOT/openlist`。目录必须预先存在，禁止两套服务同时打开或把整个上级目录挂进容器。升级和回退只跟随经核实的实际挂载。

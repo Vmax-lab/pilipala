@@ -119,14 +119,29 @@ def choose():
             return random.choice(choices) if choices else None
 
 
+def https_host(url):
+    """Require an exact HTTPS authority before parsing a signed path."""
+    if not isinstance(url, str):
+        return None
+    match = re.fullmatch(r'(?ai:https://([a-z0-9.-]+))/[^\s\\#\x00-\x1f\x7f]*', url)
+    return match[1].lower() if match else None
+
+
+def cdn_host(url):
+    host = https_host(url)
+    if not host:
+        return None
+    if host == os.environ['CDN_TO'].lower() or host in os.getenv('CDN_ALSO', '').lower().split(' '):
+        return host
+    return None
+
+
 def direct(item, source):
     url = GATEWAY + f'/Videos/{item}/stream?' + urlencode({'Static': 'true', 'MediaSourceId': source})
     with request(url, {**RANGE, **auth()}) as response:
         check(response, 302)
         url = response.getheader('Location', '')
-        target = urlsplit(url)
-        if (target.scheme != 'https' or target.username is not None or target.port not in (443, None)
-                or not target.hostname or target.hostname != os.environ['CDN_TO']):
+        if not cdn_host(url):
             raise Failure('无有效云盘直链')
         return url
 

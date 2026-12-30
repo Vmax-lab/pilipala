@@ -31,6 +31,34 @@
 | Subtitle 419 | POST | `Videos/{id}/Subtitles` | 原生 |
 | Subtitle 536、587 | GET | `FallbackFont/Fonts`、`FallbackFont/Fonts/{name}` | 原生 |
 
+## 下载域名
+
+网关和插件先把 `CDN_FROM` 改成 `CDN_TO`。改写后，播放、预读的回环入口、字幕下载及播放探测都只接受 HTTPS 完整域名，不接受用户名、端口（包括 `:443`）、通配符或后缀匹配。默认只放行 `CDN_TO`。多区域存储可在私有 `media.env` 中增加一行，已有该项时替换原行。域名之间用空格，整项用单引号，留空或省略均不增加域名。
+
+```sh
+CDN_ALSO='east.example.invalid west.example.invalid'
+```
+
+**核实单个文件的下载域名**。在有权访问该文件的宿主机上，按 `OPENLIST_ORIGIN` 选择实际回环端口，把示例路径换成该文件的 OpenList 下载路径（以 `/d/` 开头，填未转义的原文）。直接查 OpenList 才能看到改写前的域名。以下命令只发一次 HEAD，不跟随跳转，也不输出签名链接。
+
+```sh
+python3 - <<'DOMAIN'
+from http.client import HTTPConnection
+from urllib.parse import quote, urlsplit
+
+conn = HTTPConnection('127.0.0.1', 5244, timeout=8)
+try:
+    conn.request('HEAD', quote('/d/lab/media/Example/Sample 01.mkv'))
+    response = conn.getresponse()
+    url = response.getheader('Location', '') if response.status == 302 else ''
+    print(urlsplit(url).hostname or '未取得直链')
+finally:
+    conn.close()
+DOMAIN
+```
+
+未取得直链时先核实路径、权限和存储状态。只加入经核实的区域下载域名，禁止加入网盘系统提示片域名。变更后按[部署手册](../deploy/README.md)导出 `PILIPALA_DIR`，用同一份环境文件重建 `nginx` 和 `moviepilot`。探测脚本会在下次执行时读取该文件。
+
 ## 播放信息与字幕
 
 `GET/POST /Items/{id}/PlaybackInfo` 在验证用户和条目后逐个核对片源。指定版本只看该版本，未指定时所有版本都要有视频流，缺流才请 Jellyfin 探测。12.4 的 GET 可能返回同一集的全部版本，网关按条目中的片源编号再筛一次。指定编号重复或不属于此集时拒绝播放，多源的直链请求必须指定编号。两条路径都将 HTTP 片源改为 `File`，允许直放和静态流，移除路径、转码 URL 和原始请求头。这样 Web 和 Desktop 会向本网关请求视频。流请求会再次复查权限、片源编号和 STRM 前缀。

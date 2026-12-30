@@ -55,7 +55,7 @@ def create(path, data):
         os.link(tmp.name, path)
 
 
-def subtitle(data, source=None):
+def subtitle(data):
     """Return the exact local bytes and text for language detection. Never guess past a BOM."""
     try:
         if data.startswith(BOM_UTF8):
@@ -75,8 +75,6 @@ def subtitle(data, source=None):
             except UnicodeDecodeError:
                 text = data.decode('gb18030')
     except UnicodeDecodeError:
-        if source:
-            logger.warning(f'字幕无法解码，保留原始字节 {source.name}')
         return data, ''
     text = text.lstrip('\ufeff')
     return text.encode('utf-8-sig'), text
@@ -129,6 +127,10 @@ def track_info(path, text, stem=None):
     return (langs or ['und'])[0], dual, forced, 'sdh' in flags, label
 
 
+class InvalidSubtitle(ValueError):
+    """An unusable track, not a cloud outage."""
+
+
 class CloudError(ConnectionError):
     def __init__(self, status=None):
         super().__init__()
@@ -162,6 +164,9 @@ class Alist(alist.Alist):
         if not fileitem.path:
             return None
         data = self._read('get', path=fileitem.path, password=password, page=1, per_page=0, refresh=False)
+        if (Path(fileitem.path).suffix.lower() in SUB and fileitem.size and
+                data.get('size') is not None and data['size'] != fileitem.size):
+            raise InvalidSubtitle('大小不符')
         url = data.get('raw_url')
         if not url:
             url = alist.UrlUtils.adapt_request_url(self._Alist__get_base_url, '/d' + fileitem.path)
@@ -170,22 +175,79 @@ class Alist(alist.Alist):
         return (str(url), data.get('size')) if url else None
 
 
+def https_host(url):
+    """Require an exact HTTPS authority before parsing a signed path."""
+    if not isinstance(url, str):
+        return None
+    match = re.fullmatch(r'(?ai:https://([a-z0-9.-]+))/[^\s\\#\x00-\x1f\x7f]*', url)
+    return match[1].lower() if match else None
+
+
+def cdn_host(url):
+    host = https_host(url)
+    if not host:
+        return None
+    if host == os.environ['CDN_TO'].lower() or host in os.getenv('CDN_ALSO', '').lower().split(' '):
+        return host
+    return None
+
+
+def blocked(storage, item):
+    """Ask only OpenList for the URL. Never fetch or save the provider's notice clip."""
+    try:
+        stream = storage.get_stream_url(item)
+    except CloudError:
+        raise
+    except OSError as error:
+        raise CloudError from error
+    if not stream:
+        raise CloudError
+    return (https_host(stream[0]) == 'pds-system-file.oss-cn-beijing.aliyuncs.com'
+            and urlsplit(stream[0]).path == '/illegal.mp4')
+
+
 def fetch_small(storage, item):
     stream = storage.get_stream_url(item)
     if not stream:
-        raise ConnectionError
-    url = urlsplit(stream[0])
-    if url.scheme != 'https' or url.netloc not in (os.environ['CDN_FROM'], os.environ['CDN_TO']):
-        raise ConnectionError
-    with closing(HTTPSConnection(url.netloc, timeout=15)) as conn:
-        conn.request('GET', url._replace(scheme='', netloc='', fragment='').geturl())
+        raise CloudError
+    value = stream[0]
+    origin = os.getenv('CDN_FROM', '').lower()
+    if origin and https_host(value) == origin:
+        value = 'https://' + os.environ['CDN_TO'] + value[len('https://' + origin):]
+    host = cdn_host(value)
+    if not host:
+        raise InvalidSubtitle('直链域名或格式不符')
+    url = urlsplit(value)
+    with closing(HTTPSConnection(host, timeout=15)) as conn:
+        try:
+            conn.request('GET', url._replace(scheme='', netloc='', fragment='').geturl())
+        except UnicodeError as error:
+            raise InvalidSubtitle('直链格式不符') from error
         with conn.getresponse() as response:
             if response.status != 200:
-                raise CloudError(response.status)
+                if response.status in (401, 403, 408, 429) or response.status >= 500:
+                    raise CloudError(response.status)
+                raise InvalidSubtitle('下载响应不符')
             data = response.read(LIMIT + 1)
-            if len(data) != item.size:
-                raise ConnectionError
+            if not data or len(data) != item.size:
+                raise InvalidSubtitle('大小不符')
             return data
+
+
+def track_text(data, path):
+    data, text = subtitle(data)
+    ext = path.suffix.lower()
+    # Require a cue, not just an arrow in an HTML comment or a file header.
+    if ext in ('.ass', '.ssa'):
+        cue = re.search(r'(?im)^[ \t]*Dialogue[ \t]*:(?:[^,\r\n]*,){9}', text)
+    else:
+        stamp = r'(?:\d+:)?\d{1,2}:\d{2}(?:[.,]\d+)?'
+        cue = re.search(rf'(?m)^[ \t]*{stamp}[ \t]*-->[ \t]*{stamp}', text)
+        if ext == '.vtt' and not re.match(r'\s*WEBVTT(?:\s|$)', text):
+            cue = None
+    if not cue or '\x00' in text:
+        raise InvalidSubtitle('字幕格式不符')
+    return data, text
 
 
 def subtitles(video, items, storage, db):
@@ -207,12 +269,17 @@ def subtitles(video, items, storage, db):
     with TemporaryFile() as spool:
         for path, item, *stem in items:
             if not 0 < (item.size or 0) <= LIMIT:
+                logger.warning(f'跳过字幕 {path.name}，大小超出范围')
                 continue
             key = str(path), item.size, item.modify_time
             saved = db.execute('SELECT sha FROM tracks WHERE path=? AND size=? AND mtime=?', key).fetchone()
             if saved and saved[0] in known:
                 continue
-            data, text = subtitle(fetch_small(storage, item), path)
+            try:
+                data, text = track_text(fetch_small(storage, item), path)
+            except InvalidSubtitle as error:
+                logger.warning(f'跳过字幕 {path.name}，{error}')
+                continue
             lang, dual, forced, sdh, label = track_info(path, text, *stem)
             pending.append((not dual, forced, label != '简日', path.suffix.lower() != '.ass', path,
                             key, lang, sdh, label, spool.tell(), len(data)))

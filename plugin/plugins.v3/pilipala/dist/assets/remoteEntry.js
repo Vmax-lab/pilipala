@@ -293,6 +293,14 @@ const Page = {
     }
     function item(row) {
       const renamed = row.original_path && row.original_path !== row.path
+      if (row.status === 'blocked') {
+        return h('article', { key: row.item_id }, [
+          box('pp-row', [
+            box('pp-name', [h('strong', row.path), h('small', row.reason)]),
+            h('span', { class: 'pp-tag' }, '已屏蔽'),
+          ]),
+        ])
+      }
       if (row.status === 'retry') {
         return h('article', { key: row.item_id }, [
           box('pp-row', [

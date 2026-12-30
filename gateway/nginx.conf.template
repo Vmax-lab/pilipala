@@ -1,4 +1,5 @@
 load_module modules/ngx_http_js_module.so;
+env CDN_ALSO;
 worker_processes 1;
 error_log /dev/null;
 events { worker_connections 512; }
@@ -53,6 +54,7 @@ http {
     }
     server {
         listen 127.0.0.1:9003;
+        set $to_cdn "${CDN_TO}";
         location / { return 403; }
         location ~ ^/d/ {
             limit_except GET { deny all; }
@@ -61,6 +63,7 @@ http {
             proxy_set_header User-Agent $player;
             proxy_set_header Range $http_range;
             proxy_redirect https://${CDN_FROM}/ https://${CDN_TO}/;
+            js_header_filter play.checkRedirect;
             proxy_read_timeout 5s;
         }
     }

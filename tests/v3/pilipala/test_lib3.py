@@ -45,14 +45,15 @@ def test_special_checks_ids_and_tags_before_strm_and_does_not_rewrite():
         video = t.local(VIDEO)
         assert t.app.video(Path(VIDEO)) and t.app.anime in t.app.roots
         track = Path(VIDEO).with_suffix('.srt')
-        t.remote.files[track] = 4
+        caption = b'1\n00:01 --> 00:02\ntest\n'
+        t.remote.files[track] = len(caption)
         def ordered(dest, data):
             if dest == video:
                 assert dest.with_suffix('.nfo').is_file()
-                assert dest.with_suffix('.und.srt').read_bytes() == b'test'
+                assert dest.with_suffix('.und.srt').read_bytes() == caption
                 assert (dest.parent.parent / 'tvshow.nfo').is_file()
             files.create(dest, data)
-        with patch.object(plugin, 'create', ordered), patch.object(files, 'fetch_small', return_value=b'test'):
+        with patch.object(plugin, 'create', ordered), patch.object(files, 'fetch_small', return_value=caption):
             publish()
         assert video.read_bytes() == t.app.strm(Path(VIDEO))
         nfo = (video.parent.parent / 'tvshow.nfo').read_text()
@@ -79,6 +80,7 @@ def test_unknown_anime_or_wrong_series_episode_or_season_stay_pending():
 def test_multi_source_warm_by_path_and_id_only_one_request_per_episode():
     with trial() as t, closing(t.app.database()) as db:
         paths = [BASE + ' - ' + version + '.mkv' for version in ('BD', 'WEB', 'WEB v2', '4K')]
+        t.remote.files.update({Path(p): 42 for p in paths})
         db.executemany("INSERT INTO work(path,warm,signature) VALUES(?,1,'created')", [(p,) for p in paths])
         streams = [{'Type': 'Video'}]
         sources = [dict(Id=str(i), Path=t.app.strm(Path(p)).decode(), MediaStreams=[]) for i, p in enumerate(paths)]
@@ -125,7 +127,7 @@ def test_bilingual_language_labels_default_priority_and_dedup():
         dual = ('Dialogue: 0,0,0,0,0,0,0,0,0,合成字幕\\Nひらがな\n'*5).encode()
         for i, (ext, data) in enumerate([('cht_jpn.ass', dual), ('chs_jpn.ass', dual + b'\n'),
                     ('zh-Hans.forced.srt', fixtures['TEXT']), ('zh-Hant.srt', fixtures['TEXT'] + b'\n'),
-                    ('ja.srt', ('はい\n'*6).encode()), ('chs_jpn.srt', ('漢字\n'*5).encode())]):
+                    ('ja.srt', ('00:01 --> 00:02\nはい\n'*6).encode()), ('chs_jpn.srt', ('00:01 --> 00:02\n漢字\n'*5).encode())]):
             p = Path('/incoming/Fixture.' + ext)
             t.sidecar(p, data)
             tracks.append((p, fixtures['item'](p, len(data))))

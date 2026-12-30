@@ -25,7 +25,7 @@ from app.sdk.queries import list_transfer_history
 
 from . import alert, intake
 from .acceptance import verify
-from .files import Alist, TRACKS, SUB, base, create, digest, metadata, subtitles
+from .files import Alist, CloudError, TRACKS, SUB, base, blocked, create, digest, metadata, subtitles
 
 LIBRARY = Path('/library')
 CONFIG = Path('/run/secrets/pilipala.json')
@@ -488,12 +488,34 @@ class Pilipala(_PluginBase):
                 self._warm(db, full, pending, monotonic()+60)
             except InterruptedError:
                 return
+            except CloudError as error:
+                wait = intake.backoff(db, error, time())
+                logger.warning(f'预读时云盘读取失败，{wait//60} 分钟后复查')
+                return
             except (OSError, HTTPException, ValueError, KeyError, TypeError):
                 self._defer(db, 'warm')
             else:
                 db.execute("DELETE FROM backoff WHERE step='warm'")
 
+    def _can_probe(self, db, cloud, job):
+        path = Path(job)
+        try:
+            if not blocked(cloud, FileItem(storage=self.storage, path=job, name=path.name, type='file')):
+                return True
+        except CloudError as error:
+            # A publication can disappear between the local scan and the OpenList URL lookup.
+            root = next(r for r in self.roots if path.is_relative_to(r))
+            if str(error.status) not in ('404', '500') or path in intake._parents(self, cloud, root, path):
+                raise
+            db.execute('UPDATE work SET warm=2 WHERE path=?', (job,))
+            return False
+        db.execute('UPDATE work SET warm=?,warm_after=NULL,warm_failures=0 WHERE path=?',
+                   (intake.WARM_BLOCKED, job))
+        alert.hold(db, 'blocked-' + digest(job.encode()))
+        return False
+
     def _warm(self, db, full, pending, deadline):
+        cloud = Alist(self.storage)
         targets = {self.strm(Path(p)).decode(): p for p in pending}
         local = {str(self.local(Path(p))): p for p in pending}
 
@@ -550,6 +572,14 @@ class Pilipala(_PluginBase):
                     raise InterruptedError
                 if monotonic() + PROBE_TIMEOUT >= deadline:
                     return
+                for job, source in cold[:]:
+                    if not self._can_probe(db, cloud, job):
+                        pending.pop(job)
+                        cold.remove((job, source))
+                    if not self.enabled or monotonic() + PROBE_TIMEOUT >= deadline:
+                        return
+                if not cold:
+                    continue
                 batch = {job: pending.pop(job) for job, _ in cold}
                 for job, row in batch.items():
                     if row['warm_after'] is None or row['warm_failures']:

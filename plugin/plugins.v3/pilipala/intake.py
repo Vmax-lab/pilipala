@@ -17,10 +17,12 @@ from app.sdk.config import settings
 from app.sdk.logging import logger
 
 from . import alert, facts
-from .files import Alist, CloudError, create
+from .files import Alist, CloudError, blocked as is_blocked, create
 
 EXTRAS = {'trailers', 'featurettes', 'interviews', 'behind the scenes', 'extras', 'deleted scenes', 'scenes'}
 VERSION = '1.2.0'
+BLOCKED = '网盘已屏蔽此文件'
+WARM_BLOCKED = 3  # Terminal review, distinct from 2 (retry on the next reconciliation).
 
 
 def _rules():
@@ -573,8 +575,8 @@ def _existing(app, db, cloud, evidence):
 def _batch(app, db, cloud, package, first_seen, correction=None, proposed=None):
     rules = _rules()
     # Ignore only the exact revision in logical collisions. Keep every physical file in package.
-    ignored = {tuple(row) for row in db.execute("SELECT src,stamp FROM intake WHERE storage=? AND status='ignored'",
-                                                (app.storage,))}
+    ignored = {tuple(row) for row in db.execute(
+        "SELECT src,stamp FROM intake WHERE storage=? AND status IN ('ignored','blocked')", (app.storage,))}
     files = [rules.File(str(path.relative_to(app.inbox)), obj.size, str(obj.modify_time))
              for path, obj in sorted(package.items()) if (str(path), _stamp(obj)) not in ignored]
     evidence = facts.gather(files)
@@ -743,7 +745,8 @@ def _run(app, db, cloud):
     packages = _snapshot(app, cloud)
     _resume(app, db, cloud, packages)
     seen = {(str(p), _stamp(x)) for package in packages.values() for p, x in package.items()}
-    for row in db.execute("SELECT * FROM intake WHERE storage=? AND status IN ('waiting','hold','retry')", (app.storage,)):
+    for row in db.execute("SELECT * FROM intake WHERE storage=? AND status IN ('waiting','hold','retry','blocked')",
+                          (app.storage,)):
         if (row['src'], row['stamp']) not in seen:
             db.execute("UPDATE intake SET status='gone',preview_id=NULL,retry_since=NULL WHERE id=?", (row['id'],))
     # Do not let one package with incomplete metadata monopolize every post-backoff attempt.
@@ -751,6 +754,23 @@ def _run(app, db, cloud):
                                             (app.storage,))}
     for package in sorted(packages.values(), key=lambda group: not retries.isdisjoint(group)):
         waiting = _observe(app, db, package, blocked)
+        for relative, row in list(waiting.items()):
+            if not app.enabled:
+                return
+            src = Path(row['src'])
+            try:
+                if not is_blocked(cloud, package[src]):
+                    continue
+            except CloudError as error:
+                if str(error.status) not in ('404', '500') or src in _incoming(app, cloud, src.parent):
+                    raise
+                # Re-observe this package next round. No move was submitted.
+                waiting.clear()
+                break
+            db.execute("UPDATE intake SET status='blocked',reason=?,preview_id=NULL WHERE id=?",
+                       (BLOCKED, row['id']))
+            alert.hold(db, row['id'])
+            del waiting[relative]
         if not waiting:
             continue
         files, evidence, verdicts = _batch(app, db, cloud, package, min(r['seen'] for r in waiting.values()))
@@ -873,7 +893,7 @@ def held(app):
     items = []
     with closing(app.database()) as db:
         for row in db.execute("""SELECT * FROM intake WHERE storage=?
-                             AND status IN ('hold','retry','moving','uncertain') ORDER BY seen""", (app.storage,)):
+                             AND status IN ('hold','retry','moving','uncertain','blocked') ORDER BY seen""", (app.storage,)):
             entry = json.loads(row['evidence'] or '{}')
             plan = json.loads(row['plan'] or '{}')
             path = Path(row['src']).relative_to(app.inbox)
@@ -883,9 +903,13 @@ def held(app):
                 marks['rememberable'] = False
             items.append(dict(plan, **marks, id=row['id'], item_id=row['id'], path=str(path),
                               original_path=str(original) if original else None, actual=row['actual'],
-                              status=row['status'] if row['status'] in ('hold', 'retry') else 'uncertain',
+                              status=row['status'] if row['status'] in ('hold', 'retry', 'blocked') else 'uncertain',
                               reason=row['reason'] or '等待核实移动结果。', mp=entry.get('mp'),
                               candidates=entry.get('candidates', [])))
+        for path, in db.execute('SELECT path FROM work WHERE warm=?', (WARM_BLOCKED,)):
+            key = 'blocked-' + sha256(path.encode()).hexdigest()
+            items.append(dict(id=key, item_id=key, path=path, reason=BLOCKED, status='blocked',
+                              rememberable=False, candidates=[]))
     return items
 
 

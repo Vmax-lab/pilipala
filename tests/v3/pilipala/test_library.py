@@ -245,7 +245,8 @@ def test_movie_one_preview_duplicate_event_and_empty_cleanup_refused():
         t.app.reconcile()
         assert len(t.images) == len(t.updates) == len(t.reads) == 1
         assert t.row()['warm'] == 0
-        assert [op for op, _ in t.remote.calls if op != 'list'] == ['rename', 'move', 'remove']
+        assert [op for op, _ in t.remote.calls if op != 'list'] == ['rename', 'move', 'remove', 'get']
+        assert [r['path'] for op, r in t.remote.calls if op == 'get'] == [MOVIE]
 
 
 def test_show_late_subtitles_and_unchanged_full_sweep():
@@ -271,7 +272,8 @@ def test_show_late_subtitles_and_unchanged_full_sweep():
         t.app.reconcile()
         assert [u['UpdateType'] for u in t.updates] == ['Created', 'Modified']
         assert len(t.reads) == 1
-        assert [op for op, _ in t.remote.calls if op != 'list'] == ['rename', 'move'] * 3
+        assert [op for op, _ in t.remote.calls if op != 'list'] == ['rename', 'move'] * 3 + ['get']
+        assert [r['path'] for op, r in t.remote.calls if op == 'get'] == [SHOW]
         assert Path('/incoming/later/Original.S01E03.zh.srt') in t.remote.files
 
 
@@ -630,7 +632,7 @@ def test_normalized_subtitle_matches_existing_copy_without_overwriting():
 
 
 def test_subtitle_expansion_does_not_relax_download_limit_or_trigger_refetch():
-    text = '测试字幕' * 12
+    text = '00:01 --> 00:02\n' + '测试字幕' * 12
     raw = text.encode('gb18030')
     with trial() as t, patch.object(files, 'LIMIT', len(raw)):
         t.remote.files[Path(MOVIE)] = 42
@@ -646,16 +648,16 @@ def test_subtitle_expansion_does_not_relax_download_limit_or_trigger_refetch():
         assert len(t.updates) == 1
 
 
-def test_broken_subtitle_copied_verbatim_with_one_warning():
+def test_broken_subtitle_stays_in_inbox_without_blocking_video():
     for raw in (b'\xff', BOM_UTF16_LE + b'A', BOM_UTF8 + b'\x80'):
         with trial() as t, patch.object(plugin.logger, 'warning') as warn:
             t.remote.files[Path(MOVIE)] = 42
             t.sidecar('/incoming/Original.2026.srt', raw)
             t.send()
             t.advance()
-            t.app.reconcile()
-            out = t.local().with_suffix('.und.srt')
-            assert list(out.parent.glob('*.srt')) == [out] and out.read_bytes() == raw
+            assert t.local().is_file() and not list(t.local().parent.glob('*.srt'))
+            assert Path('/incoming/Original.2026.srt') in t.remote.files
+            assert not t.row('SELECT 1 FROM tracks') and not t.row('SELECT retry FROM control')[0]
             warn.assert_called_once()
             assert '字幕' in str(warn.call_args)
             assert len(t.updates) == 1
@@ -673,7 +675,7 @@ def test_actual_openlist_subtitle_get_has_no_credentials_or_redirects():
         stream.status = 302
         try:
             files.fetch_small(cloud, sub)
-        except ConnectionError:
+        except files.InvalidSubtitle:
             pass
         else:
             assert False
@@ -751,7 +753,7 @@ def test_different_default_track_and_existing_art_are_not_overwritten():
         poster = t.local().parent / 'poster.jpg'
         poster.write_bytes(b'custom')
         t.sidecar('/incoming/Original.2026.ass', DUAL)
-        t.sidecar('/incoming/Original.2026.eng.srt', ('合成试验\nTest lines\n' * 6).encode())
+        t.sidecar('/incoming/Original.2026.eng.srt', ('00:01 --> 00:02\n合成试验\nTest lines\n' * 6).encode())
         t.send()
         t.advance()
         t.sidecar('/incoming/Original.2026.ass', DUAL + b'\n')
@@ -985,7 +987,8 @@ def test_local_notify_errors_keep_subtitles_later_strm_and_intake_running():
             t.advance()
             assert {u['Path'] for u in t.updates} == {str(t.local()), str(t.local(SHOW))}
             assert [u['UpdateType'] for u in t.updates] == ['Created', 'Created']
-            assert len(t.remote.calls) == reads and len(t.reads) == 2
+            assert len(t.reads) == 2
+            assert sorted((op, r['path']) for op, r in t.remote.calls[reads:]) == [('get', MOVIE), ('get', SHOW)]
 
 
 def test_local_modified_retry_after_restart_does_not_rescrape_or_repeat_transfer():
@@ -1247,10 +1250,144 @@ def test_cloud_listing_preserves_http_status_and_intake_backoff():
         assert t.row('SELECT retry FROM control')[0] == t.now + 1800
 
 
+def test_cdn_exact_host_rewrite_and_no_unapproved_requests():
+    with patch.dict(os.environ, CDN_FROM='old.example.invalid', CDN_TO='video.example.invalid',
+                    CDN_ALSO='east.example.invalid  west.example.invalid'), \
+            patch.object(files, 'HTTPSConnection') as conn:
+        cloud = Mock()
+        sub = item('/incoming/sample.srt', len(TEXT))
+        stream = conn.return_value.getresponse.return_value.__enter__.return_value
+        stream.status, stream.read.return_value = 200, TEXT
+        for host in ('old', 'video', 'east', 'WEST'):
+            cloud.get_stream_url.return_value = ('https://' + host + '.example.invalid/sub?x=1', {})
+            assert files.fetch_small(cloud, sub) == TEXT
+            expected = 'video' if host == 'old' else host.lower()
+            conn.assert_called_with(expected + '.example.invalid', timeout=15)
+            conn.return_value.request.assert_called_with('GET', '/sub?x=1')
+        conn.reset_mock()
+        for bad in ('https://east.example.invalid:443/a', 'https://user@east.example.invalid/a',
+                    'https://east.example.invalid.bad/x', 'http://east.example.invalid/a',
+                    'https://x.east.example.invalid/a', 'https://notice.example.invalid/a',
+                    'https://east.example.invalid/a#hash', 'https://[bad/a'):
+            cloud.get_stream_url.return_value = (bad, {})
+            try:
+                files.fetch_small(cloud, sub)
+            except files.InvalidSubtitle:
+                pass
+            else:
+                assert False
+        conn.assert_not_called()
+
+
+def test_cdn_bad_subtitle_only_skips_that_track_and_does_not_move_it():
+    fetch = files.fetch_small
+    for fault in ('host', 'size', 'html', 'comment', 'invalid-url', 'limit', 'encoding', 'vtt', 'ass'):
+        with trial() as t, patch.object(files, 'fetch_small', fetch), patch.object(files, 'HTTPSConnection') as conn, \
+                patch.dict(os.environ, CDN_FROM='old.invalid', CDN_TO='cdn.example.invalid', CDN_ALSO=''), \
+                patch.object(files.logger, 'warning') as warn:
+            t.remote.files[Path(MOVIE)] = 42
+            ext = fault if fault in ('ass', 'vtt') else 'srt'
+            bad = Path('/incoming/Original.2026.tc.' + ext)
+            good = Path('/incoming/Original.2026.sc.srt')
+            t.sidecar(good, TEXT)
+            data = {'html': b'<html>notice</html>', 'encoding': b'\xff', 'comment': b'<!-- error -->',
+                    'vtt': b'WEBVTT\n\nnot a cue', 'ass': b'Dialogue: error'}.get(fault, TEXT)
+            t.sidecar(bad, data)
+            if fault == 'limit':
+                t.remote.files[bad] = files.LIMIT + 1
+            stream = conn.return_value.getresponse.return_value.__enter__.return_value
+            stream.status = 200
+
+            def url(entry):
+                if Path(entry.path) == bad:
+                    if fault == 'host':
+                        return 'https://other.invalid/PRIVATE_signed_value', {}
+                    if fault == 'invalid-url':
+                        return 'https://[bad/x', {}
+                    stream.read.return_value = b'short' if fault == 'size' else data
+                else:
+                    stream.read.return_value = TEXT
+                return 'https://cdn.example.invalid/sub', {}
+
+            with patch.object(files.Alist, 'get_stream_url', side_effect=url):
+                t.send()
+                t.advance()
+            assert not t.row('SELECT retry FROM control')[0] and t.row()['due'] is None, fault
+            assert t.local().is_file() and t.local().with_suffix('.简中.zh.srt').is_file()
+            assert bad in t.remote.files and good not in t.remote.files and t.row('SELECT count(*) FROM tracks')[0] == 1
+            assert warn.called and 'PRIVATE_' not in str(warn.call_args_list)
+
+
+def test_cdn_subtitle_transport_failure_still_defers():
+    fetch = files.fetch_small
+    for error in (TimeoutError(), ConnectionError()):
+        with trial() as t, patch.object(files, 'fetch_small', fetch), patch.object(files, 'HTTPSConnection', side_effect=error), \
+                patch.dict(os.environ, CDN_FROM='old.invalid', CDN_TO='cdn.example.invalid'):
+            t.remote.files[Path(MOVIE)] = 42
+            t.sidecar('/incoming/Original.2026.srt', TEXT)
+            t.send()
+            t.advance()
+            assert t.row('SELECT retry FROM control')[0] == t.now + 120
+
+
+def test_cdn_notice_requires_exact_host_and_path():
+    cloud = Mock()
+    host = 'pds-system-file.oss-cn-beijing.aliyuncs.com'
+    for path in ('/illegal.mp4', '/illegal.mp4?Expires=123&x=1'):
+        cloud.get_stream_url.return_value = ('https://' + host + path, {})
+        assert files.blocked(cloud, item(MOVIE))
+    for other in (host + '/illegal.mp4.bak', host + '/Illegal.mp4', host + '/x/illegal.mp4',
+                  host + '/file?target=/illegal.mp4', host + ':443/illegal.mp4',
+                  host + '.example.invalid/illegal.mp4', 'x.' + host + '/illegal.mp4',
+                  'video.example.invalid/illegal.mp4', 'user@' + host + '/illegal.mp4'):
+        cloud.get_stream_url.return_value = ('https://' + other, {})
+        assert not files.blocked(cloud, item(MOVIE)), other
+
+
+def test_cdn_warm_distinguishes_missing_source_from_cloud_limit():
+    for fault in (500, 429):
+        with trial() as t:
+            t.remote.files[Path(MOVIE)] = 42
+            t.send()
+            t.advance()
+            if fault == 500:
+                del t.remote.files[Path(MOVIE)]
+            t.remote.reject['get'] = fault
+            t.advance()
+            assert not t.reads and not plugin.intake.held(t.app)
+            assert t.row('SELECT retry FROM control')[0] == (0 if fault == 500 else t.now + 1800)
+            assert t.row()['warm'] == (2 if fault == 500 else 1)
+
+
+def test_cdn_blocked_warm_visible_once_preserves_published_files():
+    with trial() as t:
+        for path in (MOVIE, SHOW):
+            t.remote.files[Path(path)] = 42
+            t.send(path, '/incoming/' + Path(path).name)
+        t.advance()
+        before = t.local().read_bytes(), t.local().with_suffix('.nfo').read_bytes()
+        def resolve(file):
+            if file.path == MOVIE:
+                return 'https://pds-system-file.oss-cn-beijing.aliyuncs.com/illegal.mp4?PRIVATE_signed', {}
+            return 'https://video.example.invalid/file', {}
+        with patch.object(files.Alist, 'get_stream_url', side_effect=resolve) as lookup:
+            t.advance()
+            assert len(t.reads) == 1 and t.reads[0].endswith('/1/PlaybackInfo')
+            t.restart()
+            t.app.reconcile()
+            t.advance()
+            assert len(t.reads) == 1 and lookup.call_count == 2
+        row, = plugin.intake.held(t.app)
+        assert row['reason'] == '网盘已屏蔽此文件' and row['status'] == 'blocked'
+        assert row['path'].endswith(Path(MOVIE).name) and 'PRIVATE_signed' not in str(row)
+        assert before == (t.local().read_bytes(), t.local().with_suffix('.nfo').read_bytes())
+        assert not t.row('SELECT retry FROM control')[0]
+
+
 def test_cloud_download_backoff_distinguishes_refusal_from_transport():
     fetch = files.fetch_small
     for step in ('get', 'cdn'):
-        for code, wait in ((503, 120), (403, 1800), (429, 1800)):
+        for code, wait in ((503, 120), (408, 120), (403, 1800), (429, 1800)):
             with trial() as t, patch.object(files, 'fetch_small', fetch), patch.object(files, 'HTTPSConnection') as conn, \
                     patch.dict(os.environ, CDN_FROM='old.example.invalid', CDN_TO='cdn.example.invalid'):
                 t.remote.files[Path(MOVIE)] = 42

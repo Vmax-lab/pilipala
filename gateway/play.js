@@ -10,8 +10,11 @@ function download(path, prefix) {
 }
 
 function link(value, cdn) {
-    const m = /^https:\/\/([a-z0-9.-]+)(\/[^\s\\#]*)$/i.exec(value);
-    if (!m || m[1] !== cdn) return;
+    const m = /^https:\/\/([a-z0-9.-]+)\/[^\s\\#\x00-\x1f\x7f]*$/i.exec(value);
+    if (!m || m[0] !== value) return;
+    const host = m[1].toLowerCase();
+    const extra = (process.env.CDN_ALSO || '').toLowerCase().split(' ');
+    if (host !== cdn.toLowerCase() && !extra.includes(host)) return;
     const expiry = /[?&]Expires=([^&]*)/i.exec(value);
     if (expiry && !(/^\d+$/.test(expiry[1]) && Number(expiry[1]) > Date.now()/1000)) return;
     const duration = /[?&]x-oss-expires=([^&]*)/i.exec(value);
@@ -22,6 +25,15 @@ function link(value, cdn) {
         if (start + Number(duration[1])*1000 <= Date.now()) return;
     }
     return value;
+}
+
+// Jellyfin also follows the loopback redirect directly while probing cold media.
+function checkRedirect(r) {
+    if (r.status >= 300 && r.status < 400 &&
+        (r.status !== 302 || !link(r.headersOut.Location, r.variables.to_cdn))) {
+        delete r.headersOut.Location;
+        r.status = 502;
+    }
 }
 
 function nativeRequest(r) {
@@ -182,4 +194,4 @@ async function redirect(r, playback) {
     r.return(502);
 }
 
-export default {redirect, info};
+export default {redirect, info, checkRedirect};

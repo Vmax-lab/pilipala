@@ -39,6 +39,9 @@ class Stock:
         self.renamed = {}
         self.fail = None
 
+    def get_stream_url(self, file):
+        return 'https://media.example.invalid/file', {}
+
     def list(self, directory, refresh, strict):
         assert refresh and strict and directory.storage == 'remote'
         prefix = directory.path.rstrip('/')+'/'
@@ -221,6 +224,40 @@ def test_intake_intermediate_or_accepted_cannot_resubmit_or_publish():
             with closing(app.database()) as db:
                 assert not intake.publication(db, DST)
                 assert not db.execute('SELECT * FROM work').fetchone()
+
+
+def test_cdn_blocked_revision_does_not_interfere_with_healthy_sibling():
+    with fixture() as (app, cloud):
+        extra = '/in/pack/Blocked.S00E07.mkv'
+        cloud.files[extra] = item(extra)
+        def resolve(file):
+            if file.path == extra:
+                return 'https://pds-system-file.oss-cn-beijing.aliyuncs.com/illegal.mp4', {}
+            return 'https://media.example.invalid/file', {}
+        with patch.object(cloud, 'get_stream_url', side_effect=resolve):
+            for _ in range(3):
+                intake.round(app)
+        assert extra in cloud.files and DST in cloud.files and cloud.moves == 1
+        row, = intake.held(app)
+        assert row['status'] == 'blocked'
+
+
+def test_cdn_blocked_intake_is_read_only_and_never_moved():
+    with fixture() as (app, cloud):
+        with patch.object(cloud, 'get_stream_url',
+                          return_value=('https://pds-system-file.oss-cn-beijing.aliyuncs.com/illegal.mp4?PRIVATE_signed', {})) as lookup:
+            intake.round(app)
+            intake.round(app)
+            app.init_plugin({'enabled': True})
+            intake.round(app)
+            assert lookup.call_count == 1
+        row, = intake.held(app)
+        assert row['reason'] == '网盘已屏蔽此文件' and row['status'] == 'blocked'
+        assert 'PRIVATE_signed' not in str(row)
+        assert SRC in cloud.files and not cloud.moves and not cloud.requests
+        assert not intake.correct(app, row['item_id'], 91, 'episode', 0, [7], False, actor='one')['ok']
+        with closing(app.database()) as db:
+            assert not db.execute('SELECT retry FROM control').fetchone()[0]
 
 
 def test_missing_source_pack_during_settlement_keeps_receipt_and_intake_alive():

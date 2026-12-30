@@ -198,6 +198,23 @@ class ProbeTests(unittest.TestCase):
         self.assertFalse(self.tick()['ok'])
         self.assertFalse(self.calls)
 
+    def test_extra_cdn_requires_exact_https_host(self):
+        with patch.dict(os.environ, CDN_ALSO='east.example.invalid  west.example.invalid'):
+            for host in ('east.example.invalid', 'WEST.example.invalid'):
+                self.url = 'https://' + host + '/file?signed'
+                self.assertEqual(probe.direct('item', 'source'), self.url)
+            for value in ('https://east.example.invalid:443/a', 'https://x.east.example.invalid/a',
+                          'https://x@east.example.invalid/a', 'https://video.example.invalid:443/a',
+                          'http://west.example.invalid/a', 'https://notice.example.invalid/a',
+                          'https://west.example.invalid/a#fragment', 'https://east.example.invalid.bad/a'):
+                self.url = value
+                with self.assertRaises(probe.Failure):
+                    probe.direct('item', 'source')
+        with patch.dict(os.environ, CDN_ALSO=''):
+            self.url = 'https://west.example.invalid/file'
+            with self.assertRaises(probe.Failure):
+                probe.direct('item', 'source')
+
     def test_distinguishes_layer_and_bad_cdn_response(self):
         redirect = '/Videos/item/stream'
         for path, reply, layer in (

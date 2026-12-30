@@ -10,6 +10,8 @@ flock -n 9 || { [ "$#" = 0 ] && exit 0; exit 2; }
 dir=${PILIPALA_DIR:-/etc/pilipala}
 # shellcheck disable=SC1091
 . "$dir/media.env"
+CDN_ALSO=${CDN_ALSO-}
+export CDN_ALSO
 ALERT_FORMAT=${ALERT_FORMAT-json}
 case "$ALERT_FORMAT" in json|text) ;; *) exit 1 ;; esac
 OPENLIST_DNS=unknown
@@ -24,4 +26,4 @@ file=$dir/media-alert.url
 IFS= read -r MEDIA_ALERT_URL <"$file" || [ -n "$MEDIA_ALERT_URL" ]
 case "$MEDIA_ALERT_URL" in https://*) ;; *) exit 1 ;; esac
 export MEDIA_ALERT_URL OPENLIST_DNS CDN_TO ALERT_FORMAT
-exec docker exec -i -e MEDIA_ALERT_URL -e OPENLIST_DNS -e CDN_TO -e ALERT_FORMAT "$WORKER_CONTAINER" python -IB - "$@" <probe_playback.py
+exec docker exec -i -e MEDIA_ALERT_URL -e OPENLIST_DNS -e CDN_TO -e CDN_ALSO -e ALERT_FORMAT "$WORKER_CONTAINER" python -IB - "$@" <probe_playback.py

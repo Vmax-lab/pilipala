@@ -36,14 +36,16 @@ Jellyfin 和 MoviePilot 各自默认限用 2 GiB 内存，进程和线程合计�
 3. 在仓库顶层执行以下命令试装。先将下例的 `MEDIA_ROOT` 改为与 Jellyfin 相同的媒体根目录。网关只读挂载脚本、模板和媒体库，须能遍历库目录并读取外挂字幕。
 
 ```sh
+. /etc/pilipala/media.env
 MEDIA_ROOT=/srv/pilipala
 docker run -d --name pilipala-test --network host \
   --env-file /etc/pilipala/media.env -e NGINX_ENVSUBST_OUTPUT_DIR=/etc/nginx \
+  -e CDN_ALSO="${CDN_ALSO:-}" \
   --mount "type=bind,src=$MEDIA_ROOT/library,dst=/library,readonly" \
   -v "$PWD/gateway:/etc/nginx/templates:ro" nginx:1.31.11-alpine
 ```
 
-4. 先确认 9003 只监听回环地址，绝不可转发到外网或未授权本地客户端。内部入口仅允许 `/d/` 下的 GET 和 HEAD，保留 Range，去除认证头。由这一处把 `CDN_FROM` 的 HTTPS 直链域名改为 `CDN_TO`，无需更换时两项填同一域名。对外的播放入口只接受 `CDN_TO`。通过 `127.0.0.1:9002` 验证匿名拒绝、已授权的播放和拖动。对 HTTPS 入口禁记请求参数、请求头与 Location，关闭重定向缓存。播放器也须在跨域跳转时丢弃登录头。签名链接有效期内无法由本地撤销，撤权会阻止取得下一条链接。只有完成独立试放才切换外层入口。
+4. 先确认 9003 只监听回环地址，绝不可转发到外网或未授权本地客户端。内部入口仅允许 `/d/` 下的 GET 和 HEAD，保留 Range，去除认证头。由这一处把 `CDN_FROM` 的 HTTPS 直链域名改为 `CDN_TO`，无需更换时两项填同一域名。默认只接受 `CDN_TO`。存储使用多个区域时按[下载域名](gateway/ROUTES.md#下载域名)核实并填写 `CDN_ALSO`。通过 `127.0.0.1:9002` 验证匿名拒绝、已授权的播放和拖动。对 HTTPS 入口禁记请求参数、请求头与 Location，关闭重定向缓存。播放器也须在跨域跳转时丢弃登录头。签名链接有效期内无法由本地撤销，撤权会阻止取得下一条链接。只有完成独立试放才切换外层入口。
 5. 手工升级先备份配置和原镜像版本，替换版本后复跑测试与试放。撤回时切回保留的入口与旧配置，再停止试装容器。整个过程无需修改 Jellyfin 数据。
 
 ## 播放规则

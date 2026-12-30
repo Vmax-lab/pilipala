@@ -28,7 +28,8 @@ SUBS
 id=$(docker run -d --network none -v "$templates:/etc/nginx/templates:ro" -v "$library:/library:ro" \
     -e MEDIA_SSO=auto -e NGINX_ENVSUBST_OUTPUT_DIR=/etc/nginx -e OPENLIST_ORIGIN=http://127.0.0.1:5244 \
     -e STRM_PREFIX=http://127.0.0.1:9003/d/lab/media/ \
-    -e CDN_FROM=origin.example.invalid -e CDN_TO=video.example.invalid "$nginx")
+    -e CDN_FROM=origin.example.invalid -e CDN_TO=video.example.invalid \
+    -e CDN_ALSO='east.example.invalid  west.example.invalid' "$nginx")
 docker run --rm -i --network "container:$id" "$python" python -IB - -v < tests/gateway.py ||
     { docker logs "$id" 2>&1 | grep -v -E 'PRIVATE_|0123456789abcdef|fedcba9876543210|[?]' >&2 || :; exit 1; }
 if docker logs "$id" 2>&1 | grep -Eq 'PRIVATE_|0123456789abcdef|fedcba9876543210|[?]'; then

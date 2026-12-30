@@ -160,7 +160,7 @@ def test_subtitle_relocates_only_verified_local_tracks():
             t.app.reconcile()
             t.app.reconcile()
             fetch.assert_not_called()
-        assert all(op == 'list' for op, _ in t.remote.calls)
+        assert [(op, r['path']) for op, r in t.remote.calls if op != 'list'] == [('get', str(video))]
         assert len([f for f in local.parent.iterdir() if f.suffix in files.SUB]) == 3
 
 
@@ -275,7 +275,8 @@ def test_subtitle_ambiguous_target_markers_and_late_second_copy_do_not_move():
         before = dict(t.remote.files)
         t.advance()
         t.app.reconcile()
-        assert t.remote.files == before and all(op == 'list' for op, _ in t.remote.calls)
+        assert t.remote.files == before
+        assert [(op, r['path']) for op, r in t.remote.calls if op != 'list'] == [('get', str(video))]
         assert len(list(t.local(video).parent.glob('*.srt'))) == 1
 
 

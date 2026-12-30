@@ -20,11 +20,16 @@ case "$*" in
     'exec list-test nslookup dns.example.invalid')
         echo 'connection timed out'
         exit 1 ;;
-    'exec -i -e MEDIA_ALERT_URL -e OPENLIST_DNS -e CDN_TO -e ALERT_FORMAT viewer-test python -IB -'*)
+    'exec -i -e MEDIA_ALERT_URL -e OPENLIST_DNS -e CDN_TO -e CDN_ALSO -e ALERT_FORMAT viewer-test python -IB -'*)
         test "$ALERT_FORMAT" = "$expected"
         test "$MEDIA_ALERT_URL" = https://example.invalid/PRIVATE_alert
         test "$OPENLIST_DNS" = timeout
         test "$CDN_TO" = video.example.invalid
+        if [ "$expected" = json ]; then
+            test -z "$CDN_ALSO"
+        else
+            test "$CDN_ALSO" = 'east.example.invalid west.example.invalid'
+        fi
         cmp - /tmpl/probe_playback.py
         echo tick >>/tmp/ticks ;;
     *) exit 7 ;;
@@ -40,6 +45,7 @@ test ! -e /tmp/ticks
 expected=json sh /tmpl/probe.sh
 test "$(cat /tmp/ticks)" = tick
 echo ALERT_FORMAT=text >>media.env
+echo "CDN_ALSO='east.example.invalid west.example.invalid'" >>media.env
 expected=text sh /tmpl/probe.sh --check
 echo ALERT_FORMAT=invalid >>media.env
 if expected=invalid sh /tmpl/probe.sh; then exit 3; fi

@@ -16,6 +16,8 @@ set -a
 # shellcheck disable=SC1090
 . "$cfg"
 set +a
+CDN_ALSO=${CDN_ALSO-}
+export CDN_ALSO
 ALERT_FORMAT=${ALERT_FORMAT-json}
 case "$ALERT_FORMAT" in json|text) ;; *) fail '请检查 ALERT_FORMAT。' ;; esac
 MEDIA_ALERT_URL=$(cat "$PILIPALA_DIR/media-alert.url")
@@ -91,7 +93,7 @@ weekly() {
 
 # Share the normal probe's slot, credentials, viewer check and byte budget.
 probe() {
-    docker exec -i -e CDN_TO -e MEDIA_ALERT_URL -e ALERT_FORMAT "$WORKER_CONTAINER" python -IB - "$1" <../gateway/probe_playback.py 2>/dev/null
+    docker exec -i -e CDN_TO -e CDN_ALSO -e MEDIA_ALERT_URL -e ALERT_FORMAT "$WORKER_CONTAINER" python -IB - "$1" <../gateway/probe_playback.py 2>/dev/null
 }
 sample() {
     printf 'header = "X-API-KEY: %s"\n' "$token" |

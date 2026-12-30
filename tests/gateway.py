@@ -309,6 +309,19 @@ class Gateway(unittest.TestCase):
         self.ol.delay = True
         self.denied(502)
 
+    def test_extra_cdn_exact_https_names(self):
+        for host in ('east.example.invalid', 'WEST.example.invalid'):
+            self.ol.target = 'https://' + host + '/file?Expires=4102444800&Signature=' + SIGN
+            self.assertEqual(fetch()[:2], (302, self.ol.target))
+            self.assertEqual(fetch('/d/lab/media/a', port=9003)[:2], (302, self.ol.target))
+        for target in ('https://east.example.invalid:443/a', 'https://user@east.example.invalid/a',
+                       'http://east.example.invalid/a', 'https://x.east.example.invalid/a',
+                       'https://east.example.invalid.bad/a', 'https://notice.example.invalid/a',
+                       'https://west.example.invalid/a?Expires=1'):
+            self.ol.target = target
+            self.denied(502)
+            self.denied(502, '/d/lab/media/a', port=9003)
+
     def test_unknown_domain_expired_or_no_redirect(self):
         original = self.ol.target
         for target in ['https://video.example.invalid.bad/a', 'http://origin.example.invalid/a',
