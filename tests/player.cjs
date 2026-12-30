@@ -1,0 +1,165 @@
+// Offline browser contract for Jellyfin's details view. Run with Playwright and Chromium.
+const {chromium} = require('playwright');
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const {test, before, after} = require('node:test');
+const item = 'a'.repeat(32);
+const root = 'https://media.example.invalid';
+const video = '/local-player/' + item + '/v2/1234567890/' + 'b'.repeat(32) + '/' + 'c'.repeat(64) + '/video.mp4';
+let browser;
+before(async () => { browser = await chromium.launch(); });
+after(async () => browser?.close());
+
+async function fixture(t, width, platform, type = 'Movie', ua = 'Desktop', touch = false) {
+    const page = await browser.newPage({viewport: {width, height: 700}, userAgent: ua, hasTouch: touch});
+    t.after(() => page.close());
+    page.setDefaultTimeout(2500);
+    const errors = [];
+    page.on('pageerror', e => errors.push(e.message));
+    t.after(() => assert.deepEqual(errors, []));
+    await page.addInitScript(({platform, type, item}) => {
+        Object.defineProperty(navigator, 'platform', {value: platform});
+        window.opened = [];
+        window.watched = [];
+        window.ApiClient = {
+            getCurrentUserId: () => 'viewer', serverId: () => 'server',
+            getItem: async () => ({Id: item, Type: type, MediaSources: [{Id:'v1'}, {Id:'v2'}]}),
+            setRequestHeaders: h => { h.Authorization = 'MediaBrowser fixture'; },
+            markPlayed: async (...args) => watched.push(args)
+        };
+        document.addEventListener('click', e => {
+            if (e.target.closest('.btnPlay')) opened.push('web');
+            const a = e.target.closest('a');
+            if (a) {
+                e.preventDefault();
+                opened.push(a.href);
+            }
+        });
+    }, {platform, type, item});
+    const requests = [];
+    await page.route('**/*', route => {
+        const request = route.request();
+        const url = new URL(request.url());
+        if (url.origin !== root) return route.abort();
+        if (url.pathname === '/local-player/issue') {
+            requests.push([request.headers().authorization, request.postDataJSON()]);
+            return route.fulfill({json:{start:12.75, video,
+                subtitle:video.replace('video.mp4','subtitle-2.srt')}});
+        }
+        if (/^\/local-player\.(css|js)$/.test(url.pathname))
+            return route.fulfill({path:path.join(__dirname, '../gateway', url.pathname)});
+        return route.fulfill({contentType:'text/html; charset=utf-8', headers:{'Content-Security-Policy':"default-src 'self'"},
+            body:'<!doctype html><html><head><link rel="stylesheet" href="/local-player.css">' +
+                '<script defer src="/local-player.js"></script></head><body>' +
+                '<div id="itemDetailPage" class="page itemDetailPage"><div class="mainDetailButtons">' +
+                '<button class="detailButton btnPlay" data-action="resume">播放</button>' +
+                '<button class="detailButton btnReplay">重播</button></div>' +
+                '<select class="selectSource"><option>v1</option><option>v2</option></select>' +
+                '<select class="selectSubtitles"><option value="2">字幕</option></select></div></body></html>'});
+    });
+    await page.goto(root+'/web/#/details?id='+item+'&serverId=server');
+    return {page, requests, button: name => page.getByRole('button', {name, exact:true})};
+}
+
+for (const [width, platform, type, primary] of [
+    [1440, 'MacIntel', 'Movie', 'IINA'], [390, 'Win32', 'Episode', 'PotPlayer'], [320, 'MacIntel', 'Episode', 'IINA']
+]) test('details, choice and return at '+width, async t => {
+    const {page, requests, button} = await fixture(t, width, platform, type);
+    const play = button('本机播放');
+    await play.waitFor();
+    const fits = async () => assert.ok(await page.evaluate(() =>
+        document.documentElement.scrollWidth <= innerWidth &&
+        [...document.querySelectorAll('dialog[open]')].every(d => d.scrollWidth <= d.clientWidth)));
+    await fits();
+    for (const target of [play, button('选择播放器')]) {
+        const rect = await target.boundingBox();
+        assert.ok(rect.width >= 44 && rect.height >= 44);
+    }
+    await button('播放').click();
+    await play.press('Enter');
+    const dialog = page.getByRole('dialog');
+    await dialog.waitFor();
+    await fits();
+    const always = page.getByLabel('以后点播放都用它打开');
+    assert.equal(await always.isChecked(), false);
+    await page.keyboard.press('Escape');
+    assert.equal(requests.length, 0);
+    await page.selectOption('.selectSource', 'v2');
+    await play.click();
+    await button('打开').click();
+    await page.waitForFunction(() => opened.length === 2);
+    assert.deepEqual(requests, [['MediaBrowser fixture', {item, source:'v2', subtitle:2}]]);
+    const url = root+video;
+    assert.deepEqual(await page.evaluate(() => opened), ['web', primary === 'IINA' ?
+        'iina://weblink?url='+encodeURIComponent(url)+'&mpv_start=12.75' : 'potplayer://'+encodeURIComponent(url)]);
+    await page.evaluate(() => { window.dispatchEvent(new Event('blur')); window.dispatchEvent(new Event('focus')); });
+    await button('标为已看完').click();
+    assert.deepEqual(await page.evaluate(() => watched), [['viewer', item]]);
+    await fits();
+    assert.ok((await page.getByRole('link', {name:'下载所选字幕'}).getAttribute('href')).endsWith('.srt'));
+    await page.reload();
+    await play.click();
+    await page.waitForFunction(() => opened.length === 1);
+    await button('选择播放器').click();
+    await page.getByLabel('播放器', {exact:true}).selectOption({label:'mpv'});
+    await always.check();
+    await button('打开').click();
+    await page.waitForFunction(() => opened.length === 2);
+    await page.reload();
+    await play.waitFor();
+    await button('播放').click();
+    await page.waitForFunction(() => opened.length > 0);
+    assert.deepEqual(await page.evaluate(() => opened), ['mpv://'+encodeURIComponent(url)]);
+    const link = page.getByRole('link', {name:/官网/});
+    assert.equal(await link.isVisible(), false);
+    if (width === 320) {
+        await link.waitFor({timeout:6000});
+        assert.equal(await link.getAttribute('href'), 'https://mpv.io/installation/');
+        await fits();
+    }
+    await page.evaluate(() => { location.hash = '#/home'; });
+    await play.waitFor({state:'detached'});
+    await button('播放').click();
+    assert.equal(await page.evaluate(() => opened.at(-1)), 'web');
+});
+
+for (const [platform, ua, touch, type] of [
+    ['MacIntel', 'Mobile', true, 'Movie'], ['MacIntel', 'Safari', true, 'Movie'],
+    ['Win32', 'SmartTV', false, 'Episode'], ['Win32', 'Tablet', true, 'Episode'],
+    ['Linux', 'Desktop', false, 'Movie'], ['MacIntel', 'Desktop', false, 'Series']
+]) test('no control for '+[platform,ua,type].join(' '), async t => {
+    const {page, button} = await fixture(t, 390, platform, type, ua, touch);
+    await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
+    assert.equal(await button('本机播放').count(), 0);
+});
+
+test('refused ticket keeps the browser on the details page', async t => {
+    const {page, button} = await fixture(t, 320, 'Win32');
+    await page.route('**/local-player/issue', route => route.fulfill({status:403}));
+    await button('本机播放').click();
+    await button('打开').click();
+    await page.getByText(/无法获取播放链接/).waitFor();
+    assert.deepEqual(await page.evaluate(() => opened), []);
+    assert.ok(await button('本机播放').isEnabled());
+    assert.equal(await page.getByRole('link').count(), 0);
+    await button('播放').click();
+    assert.deepEqual(await page.evaluate(() => opened), ['web']);
+});
+
+test('clearing the preference restores web playback after reload', async t => {
+    const {page, button} = await fixture(t, 1440, 'MacIntel');
+    await button('本机播放').click();
+    const always = page.getByLabel('以后点播放都用它打开');
+    await always.check();
+    await button('打开').click();
+    await page.waitForFunction(() => opened.length === 1);
+    await button('选择播放器').click();
+    assert.ok(await always.isChecked());
+    await always.uncheck();
+    await button('打开').click();
+    await page.waitForFunction(() => opened.length === 2);
+    await page.reload();
+    await button('本机播放').waitFor();
+    await button('播放').press('Enter');
+    assert.deepEqual(await page.evaluate(() => opened), ['web']);
+});

@@ -19,6 +19,9 @@ tar -cf - deploy/compose.yaml deploy/media.env.example |
               n && /create_host_path: false/ {n=0; mounted++}
               END {exit !(ro==2 && mounted==3)}" resolved
         printf "%s\n" jellyfin/jellyfin:12.4 jxxghp/moviepilot-v3:3.4.0 nginx:1.31.11-alpine openlistteam/openlist:v4.2.2 | cmp - actual
+        export LOCAL_PLAYER=on LOCAL_PLAYER_KEY=fixture
+        test "$(compose config | grep -c "LOCAL_PLAYER_KEY: fixture")" = 1
+        unset LOCAL_PLAYER LOCAL_PLAYER_KEY
         export CDN_ALSO="east.example.invalid west.example.invalid"
         test "$(compose config | grep -c "CDN_ALSO: east.example.invalid west.example.invalid")" = 2
         export OPENLIST_DATA=/test/imported/data

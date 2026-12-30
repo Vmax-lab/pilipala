@@ -2,7 +2,9 @@
 from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import hmac
 import json
+import os
 from statistics import median
 from threading import Thread
 import time
@@ -82,7 +84,7 @@ class Handler(BaseHTTPRequestHandler):
             if not good:
                 return self.reply(401, {'error': LIBRARY})
             if path == '/Users/Me':
-                return self.reply(self.server.status, {'Policy': self.server.policy})
+                return self.reply(self.server.status, {'Id': 'c' * 32, 'Policy': self.server.policy})
             return self.reply(self.server.detail, self.server.item)
         return self.reply(200, {'test': path, 'Path': LIBRARY + 'a', 'other': LIBRARY + 'b'})
 
@@ -129,6 +131,132 @@ class Gateway(unittest.TestCase):
         self.assertIsNone(location)
         for marker in [LIBRARY, SIGN, TOKEN, '127.0.0.1']:
             self.assertNotIn(marker.encode(), body)
+
+    def issue(self, **options):
+        self.jf.item.update(Type='Episode', UserData={'PlaybackPositionTicks': 127500000})
+        body = dict(item=ITEM, source=ITEM, **options)
+        return fetch('/local-player/issue', 'POST', body=json.dumps(body))
+
+    def test_local_player_assets(self):
+        if os.environ.get('TEST_PLAYER_OFF'):
+            original = b'<html><head><script defer src="/sso.js" data-auto="auto" data-finish="0"></script></head><body>fixture</body></html>'
+            for path in ('/web/', '/web/index.html'):
+                self.assertEqual(fetch(path)[2], original)
+            for path in ('/local-player.js', '/local-player.css', '/local-player/issue'):
+                self.denied(404, path)
+            return
+        for path in ('/web/', '/web/index.html'):
+            html = fetch(path)[2]
+            self.assertIn(b'/sso.js', html)
+            for asset in ('/local-player.js', '/local-player.css'):
+                self.assertEqual(html.count(asset.encode()), 1)
+                self.assertEqual(fetch(asset)[0], 200)
+        self.assertNotIn(b'/local-player', fetch('/web/main.js')[2])
+        self.denied(404, '/_player_check/Users/Me')
+
+    def test_local_player_version_resume_and_sidecar(self):
+        self.jf.item['MediaSources'].insert(0, dict(Id='b'*32, Path=LIBRARY+'wrong.mp4'))
+        self.source['MediaStreams'] = [
+            dict(Index=2, Type='Subtitle', IsExternal=True, IsTextSubtitleStream=True,
+                 Path='/library/sample.srt', Codec='subrip')]
+        status, _, body = self.issue(subtitle=2)
+        self.assertEqual(status, 200)
+        data = json.loads(body)
+        self.assertEqual(data['start'], 12.75)
+        for marker in (TOKEN, 'b7'*32, LIBRARY, 'ApiKey', '?', '/library/', SIGN):
+            self.assertNotIn(marker.encode(), body)
+        self.assertTrue(data['subtitle'].endswith('.srt'))
+        self.assertEqual(fetch(data['subtitle'], auth=None)[::2], (200, b'local text'))
+        for method in ('GET', 'HEAD'):
+            headers = {}
+            result = fetch(data['video'], method, auth=None, response_headers=headers,
+                           **{'User-Agent': 'External', 'Range': 'bytes=1-2'})
+            self.assertEqual(result[:2], (302, self.ol.target.replace('origin.', 'video.')))
+            self.assertIn('no-store', headers['Cache-Control'])
+            self.assertEqual([c[1] for c in CALLS[-3:]],
+                             ['/Users/Me', '/Items/' + ITEM, '/d/lab/media/' + quote(SAMPLE)])
+            self.assertNotIn('Authorization', CALLS[-1][2])
+            self.assertEqual(CALLS[-1][2]['User-Agent'], 'External')
+        track = self.source['MediaStreams'][0]
+        track['Path'] = '/library/fixture.en.srt'
+        self.denied(403, data['subtitle'], auth=None)
+        track['Path'] = '/library/link.srt'
+        self.assertEqual(fetch(json.loads(self.issue(subtitle=2)[2])['subtitle'], auth=None)[0], 403)
+
+    def test_local_player_scope_and_expiry(self):
+        self.source['MediaStreams'] = [dict(Index=1, Type='Subtitle', IsExternal=True,
+            IsTextSubtitleStream=True, Path='/library/sample.ass', Codec='ass')]
+        status, _, body = self.issue(subtitle=1)
+        self.assertEqual(status, 200)
+        data = json.loads(body)
+        video = data['video']
+        prefix, route, item, source, exp, nonce, sig, file = video.split('/')
+        self.assertEqual((prefix, route, item, source), ('', 'local-player', ITEM, ITEM))
+        self.assertAlmostEqual(int(exp)-time.time(), 43200, delta=3)
+        expected = hmac.digest(bytes.fromhex('b7'*32), '/'.join([item, source, exp, nonce, file]).encode(), 'sha256')
+        self.assertEqual(sig, expected.hex())
+        changed = ('1' if sig[0] == '0' else '0') + sig[1:]
+        CALLS.clear()
+        for path in [video.replace(sig, changed), video.replace(ITEM, 'd'*32, 1),
+                     video.replace('/'+source+'/'+exp, '/other/'+exp),
+                     video.replace(file, 'subtitle-1.ass'), video.replace(file, 'Users/Me'),
+                     data['subtitle'].replace('subtitle-1', 'subtitle-2'),
+                     video+'?MediaSourceId=other', video+'?ApiKey='+TOKEN]:
+            self.denied(403, path, auth=None)
+        # A correctly signed past deadline must fail with the original entry still live.
+        old = str(int(time.time())-1)
+        mac = hmac.digest(bytes.fromhex('b7'*32), '/'.join([item, source, old, nonce, file]).encode(), 'sha256').hex()
+        self.denied(403, video.replace(exp, old).replace(sig, mac), auth=None)
+        self.denied(405, video, 'POST')
+        self.assertEqual(CALLS, [])
+
+    def test_local_player_login_and_revocation(self):
+        request = json.dumps(dict(item=ITEM, source=ITEM))
+        for bad in (None, 'Bearer expired'):
+            self.denied(401, '/local-player/issue', 'POST', auth=bad, body=request)
+        self.denied(405, '/local-player/issue')
+        self.denied(400, '/local-player/issue', 'POST', body='{}')
+        self.denied(400, '/local-player/issue', 'POST', body='{')
+        self.denied(403, '/local-player/issue?ApiKey='+TOKEN, 'POST', auth=None, body=request)
+        self.source['MediaStreams'] = [dict(Index=4, Type='Subtitle', IsExternal=True,
+            IsTextSubtitleStream=True, Path='/library/sample.srt', Codec='srt')]
+        status, _, body = self.issue(subtitle=4)
+        self.assertEqual(status, 200)
+        data = json.loads(body)
+        for field, value in [('IsDisabled', True), ('EnableMediaPlayback', False)]:
+            self.jf.policy[field] = value
+            self.assertEqual(self.issue()[0], 403)
+            for target in ('video', 'subtitle'):
+                self.denied(403, data[target], auth=SWIFT)
+            self.jf.policy[field] = not value
+        self.jf.status = 401
+        self.denied(401, data['video'], auth=SWIFT, **{'X-Emby-Token': OTHER})
+        self.assertEqual(CALLS[-1][2]['Authorization'], KEY)
+        self.assertNotIn('X-Emby-Token', CALLS[-1][2])
+        self.jf.status = 200
+        self.jf.item['PlayAccess'] = 'None'
+        self.assertEqual(self.issue()[0], 403)
+        self.denied(403, data['video'], auth=None)
+        self.assertFalse(any(port == 5244 for port, _, _ in CALLS))
+
+    def test_local_player_source_and_cdn_checks(self):
+        status, _, body = self.issue()
+        self.assertEqual(status, 200)
+        data = json.loads(body)
+        self.assertIsNone(data['subtitle'])
+        self.ol.target = 'https://other.example.invalid/movie'
+        self.denied(502, data['video'], auth=None)
+        self.source['Path'] = LIBRARY+'different.mp4'
+        self.denied(403, data['video'], auth=None)
+        self.source['Id'] = 'other'
+        self.assertEqual(self.issue()[0], 403)
+        self.denied(403, data['video'], auth=None)
+        self.source['Id'] = ITEM
+        self.jf.item['MediaSources'].append(self.source.copy())
+        self.assertEqual(self.issue()[0], 403)
+        self.jf.item['MediaSources'].pop()
+        self.source['Path'] = 'https://other.example.invalid/test'
+        self.assertEqual(self.issue()[0], 403)
 
     def test_sso(self):
         cookie = '__Host-media-sso=f.' + 'A'*43
