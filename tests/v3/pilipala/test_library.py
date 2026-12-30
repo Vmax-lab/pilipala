@@ -7,7 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote, urlsplit
 
 import app.plugins.pilipala as plugin
 from app.modules.filemanager.storages.alist import Alist
@@ -1134,6 +1134,141 @@ def test_local_warm_budget_leaves_unstarted_jobs_ready_for_next_round():
                 break
             t.now += 60
         assert len(set(t.reads)) == len(t.reads) == 10
+
+
+def test_paged_warm_350_ordinary_ticks_one_timeout():
+    with trial() as t, patch.object(plugin, 'monotonic', lambda: t.now):
+        for i in range(350):
+            path = f'/media/Movies/Batch/Fixture {i:03}.mkv'
+            t.remote.files[Path(path)] = 42
+            t.send(path, f'/incoming/Fixture {i:03}.mkv')
+        t.advance()
+        assert len(t.index) == 350
+        for name in t.index:
+            os.utime(name, (t.now, t.now))
+        t.remote.calls.clear()
+        items = list(t.index.values())
+        failed = '/Items/162/PlaybackInfo'
+        attempts, pages = [], []
+        def jelly(path, body=None):
+            if path.startswith('/Items?'):
+                args = parse_qs(urlsplit(path).query)
+                assert args['Limit'] == ['100']
+                start = int(args['StartIndex'][0])
+                pages.append(start)
+                t.now += 1
+                return dict(Items=items[start:start+100], TotalRecordCount=len(items))
+            attempts.append((path, t.now, tick))
+            if path == failed and failed not in t.reads:
+                t.reads.append(path)
+                t.now += plugin.PROBE_TIMEOUT
+                raise TimeoutError
+            return t.jelly(path, body)
+        t.app.jelly = jelly
+        plugin.sleep.side_effect = lambda seconds: setattr(t, 'now', t.now + seconds)
+        first = t.now + 901
+        for tick in range(16):
+            start = t.now = first + 60*tick
+            t.app.tick()
+            assert t.now - start <= 60
+            assert not t.row('SELECT retry FROM control')[0]
+            assert not t.row('SELECT count(*) FROM work WHERE warm=2')[0], (tick, pages, len(t.reads))
+            if not t.row('SELECT count(*) FROM work WHERE warm!=0')[0]:
+                break
+        assert t.row('SELECT count(*) FROM work WHERE warm=0')[0] == 350
+        assert len(t.reads) == 351 and len(set(t.reads)) == 350 and t.reads.count(failed) == 2
+        assert {0, 100, 200, 300} <= set(pages)
+        assert all(b[1] - a[1] >= 1 for a, b in zip(attempts, attempts[1:]))
+        i = t.reads.index(failed)
+        assert attempts[i+1][2] == attempts[i][2] and attempts[i+1][0] != failed
+        assert attempts[t.reads.index(failed, i+1)][1] - attempts[i][1] >= 120
+        assert [op for op, _ in t.remote.calls] == ['get'] * 351
+
+
+def test_paged_warm_resumes_after_slow_index_and_spares_new_work():
+    with trial() as t, patch.object(plugin, 'monotonic', lambda: t.now):
+        for path in (MOVIE, SHOW):
+            t.remote.files[Path(path)] = 42
+            t.send(path, '/incoming/' + Path(path).name)
+        t.advance()
+        for name in t.index:
+            os.utime(name, (t.now, t.now))
+        t.now += 901
+        # The first page's reservation expires while the scan is on a later page.
+        with closing(t.app.database()) as db:
+            db.execute('UPDATE work SET warm_after=? WHERE path=?', (t.now+60, SHOW))
+        items = [t.index[str(t.local(SHOW))]] + [{} for _ in range(599)] + [t.index[str(t.local())]]
+        pages = []
+        def slow(path, body=None):
+            if path.startswith('/Items?'):
+                start = int(parse_qs(urlsplit(path).query)['StartIndex'][0])
+                pages.append(start)
+                t.now += 10
+                return dict(Items=items[start:start+100], TotalRecordCount=len(items))
+            return t.jelly(path, body)
+        t.app.jelly = slow
+        t.app.tick()
+        assert not t.reads and t.row()['warm'] == 1
+        t.advance()
+        assert t.row('SELECT count(*) FROM work WHERE warm=1')[0] == 1
+        assert t.reads == ['/Items/0/PlaybackInfo'] and 600 in pages
+        t.advance()
+        assert t.reads == ['/Items/0/PlaybackInfo', '/Items/1/PlaybackInfo']
+        assert not t.row('SELECT count(*) FROM work WHERE warm!=0')[0]
+
+
+def test_paged_warm_incomplete_index_never_confirms_absence():
+    with trial() as t:
+        t.remote.files[Path(MOVIE)] = 42
+        t.send()
+        t.advance()
+        os.utime(t.local(), (t.now, t.now))
+        t.app.jelly = Mock(return_value=dict(Items=[], TotalRecordCount=1))
+        t.advance(901)
+        assert t.row()['warm'] == 1 and not t.reads
+        t.app.jelly = Mock(side_effect=[dict(Items=[{}] * 100, TotalRecordCount=102),
+                                        dict(Items=[{}], TotalRecordCount=101)])
+        t.advance()
+        assert t.row()['warm'] == 1 and not t.reads
+        t.app.jelly = t.jelly
+        t.advance(120)
+        assert len(t.reads) == 1 and t.row()['warm'] == 0
+
+
+def test_paged_warm_legacy_recovery_once_keeps_reservations_and_blocks():
+    with trial() as t:
+        for path in (MOVIE, SHOW):
+            t.remote.files[Path(path)] = 42
+            t.send(path, '/incoming/' + Path(path).name)
+        t.advance()
+        with closing(t.app.database()) as db:
+            # Version 1.2.5 leaves user_version at SQLite's default.
+            db.execute('PRAGMA user_version=0')
+            db.execute('UPDATE work SET warm=2 WHERE path=?', (MOVIE,))
+            db.execute('UPDATE work SET warm_after=? WHERE path=?', (t.now+1800, SHOW))
+            db.execute('INSERT INTO work(path,warm,signature) VALUES(?,3,?)', (MOVIE+'.mp4', 'created'))
+            db.execute('INSERT INTO work(path,warm,signature,warm_failures) VALUES(?,2,?,3)', (SHOW+'.mp4', 'created'))
+        t.remote.calls.clear()
+        t.restart()
+        t.advance()
+        assert t.reads == ['/Items/0/PlaybackInfo']
+        assert t.row('SELECT count(*) FROM work WHERE warm=3')[0] == 1
+        assert t.row('SELECT count(*) FROM work WHERE warm=2 AND warm_failures=3')[0] == 1
+        with closing(t.app.database()) as db:
+            db.execute('UPDATE work SET warm=2 WHERE path=?', (MOVIE,))
+        t.restart()
+        t.advance(1738)
+        assert len(t.reads) == 1
+        t.advance(1)
+        assert t.reads == ['/Items/0/PlaybackInfo', '/Items/1/PlaybackInfo']
+        assert [op for op, _ in t.remote.calls] == ['get', 'get']
+
+
+def test_paged_warm_daytime_reconciliation_schedule():
+    with trial() as t:
+        check = next(s for s in t.app.get_service() if s['id'] == 'PilipalaCheck')
+        fields = {f.name: str(f) for f in check['trigger'].fields}
+        assert (fields['hour'], fields['minute']) == ('7', '20')
 
 
 def test_missing_show_does_not_block_publication_warming_or_daily_recovery():

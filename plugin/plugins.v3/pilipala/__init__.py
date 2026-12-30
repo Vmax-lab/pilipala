@@ -89,7 +89,7 @@ class Pilipala(_PluginBase):
     plugin_name = '本地直放库'
     plugin_desc = '预览电影、剧集和番剧，核对整理落点，在本地生成 STRM、字幕和图文，通知 Jellyfin 并预读新片。'
     plugin_icon = 'scraper.svg'
-    plugin_version = '1.2.5'
+    plugin_version = '1.2.6'
     plugin_author = 'pilipala'
     plugin_config_prefix = 'pilipala_'
     supports_storage_instances = True
@@ -130,6 +130,14 @@ class Pilipala(_PluginBase):
                 db.execute('ALTER TABLE work ADD COLUMN notify TEXT')
             if 'warm_failures' not in columns:
                 db.execute('ALTER TABLE work ADD COLUMN warm_failures INTEGER NOT NULL DEFAULT 0')
+            # Older releases deferred even unvisited index pages. Requeue once,
+            # preserving reservations and the cutoff after three failed probes.
+            db.execute('BEGIN IMMEDIATE')
+            if db.execute('PRAGMA user_version').fetchone()[0] == 0:
+                db.execute('UPDATE work SET warm=1 WHERE warm=2 AND warm_failures<3')
+                db.execute('PRAGMA user_version=1')
+            db.commit()
+        self._warm_scan = None
         self.enabled = True
 
     def database(self):
@@ -530,13 +538,25 @@ class Pilipala(_PluginBase):
             pending.pop(job, None)
             db.execute('UPDATE work SET warm=0, warm_after=NULL, warm_failures=0 WHERE path=?', (job,))
 
-        start = 0
+        # Resume at the first unfinished Jellyfin page. A restart can safely
+        # rescan from zero because each completed source is settled in SQLite.
+        if full or self._warm_scan is None:
+            start, total, unseen = 0, None, set(pending)
+        else:
+            start, total, unseen = self._warm_scan
+            unseen.intersection_update(pending)
         while pending:
+            self._warm_scan = (start, total, unseen) if start else None
             if monotonic() + PROBE_TIMEOUT >= deadline:
                 return
             page = self.jelly('/Items?Recursive=true&IncludeItemTypes=Movie,Episode&Fields=Path,MediaStreams,MediaSources'
                               '&EnableImages=false&EnableUserData=false&SortBy=DateCreated&SortOrder=Descending'
                               f'&StartIndex={start}&Limit=100')
+            # A changing index can shift offsets. Still warm matches, but
+            # never infer absence from this pass or for newly eligible jobs.
+            if total is not None and total != page['TotalRecordCount']:
+                unseen.clear()
+            total = page['TotalRecordCount']
             for item in page['Items']:
                 if not self.enabled:
                     raise InterruptedError
@@ -545,6 +565,7 @@ class Pilipala(_PluginBase):
                 sources = item.get('MediaSources') or []
                 matches = []
                 if sources:
+                    unseen.difference_update(targets.get(s.get('Path')) for s in sources)
                     if not unique(sources):
                         continue
                     for source in sources:
@@ -553,6 +574,7 @@ class Pilipala(_PluginBase):
                             matches.append((job, source))
                 elif item.get('Path') in local:
                     job = local[item['Path']]
+                    unseen.discard(job)
                     if job in pending:
                         matches.append((job, item))
                 cold = []
@@ -610,11 +632,14 @@ class Pilipala(_PluginBase):
                           result[0].get('Id', item['Id']) == item['Id']):
                         done(job)
             start += len(page['Items'])
-            if not full or not page['Items'] or start >= page['TotalRecordCount']:
+            if not page['Items'] or start >= total:
                 break
-        # Jellyfin defers file events. Give the index fifteen minutes to catch up.
+        self._warm_scan = None
+        if start != total or not unseen:
+            return
+        # Only a complete pass can confirm absence after the index grace period.
         db.executemany('UPDATE work SET warm=2 WHERE path=?',
-                       [(job,) for name, job in local.items() if job in pending
+                       [(job,) for name, job in local.items() if job in unseen
                         and (not Path(name).is_file() or time() - Path(name).stat().st_mtime > 900)])
 
     def tick(self):
@@ -674,7 +699,7 @@ class Pilipala(_PluginBase):
                 {'id': 'PilipalaQueue', 'name': '直放入库待办',
                  'trigger': CronTrigger(second=10, timezone=settings.TZ), 'func': self.tick},
                 {'id': 'PilipalaCheck', 'name': '直放库对账',
-                 'trigger': CronTrigger(hour=3, minute=20, timezone=settings.TZ), 'func': self.reconcile}]
+                 'trigger': CronTrigger(hour=7, minute=20, timezone=settings.TZ), 'func': self.reconcile}]
 
     def get_form(self):
         return [{'component': 'VSwitch', 'props': {'model': 'enabled', 'label': '启用本地直放库'}}], {'enabled': False}
