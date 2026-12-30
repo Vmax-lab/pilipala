@@ -6,14 +6,13 @@ import re
 import sqlite3
 from collections import Counter, defaultdict
 from contextlib import closing
-from http.client import HTTPConnection
+from http.client import HTTPConnection, HTTPException
 from pathlib import Path
-from time import sleep, time
+from time import monotonic, sleep, time
 from urllib.parse import quote
 
 from apscheduler.triggers.cron import CronTrigger
 from app.chain.media import MediaChain
-from app.modules.filemanager.storages.alist import Alist
 from app.schemas.file import FileItem
 from app.schemas.transfer import TransferInfo
 from app.schemas.types import ChainEventType, EventType
@@ -26,10 +25,11 @@ from app.sdk.queries import list_transfer_history
 
 from . import alert, intake
 from .acceptance import verify
-from .files import TRACKS, SUB, base, create, digest, metadata, subtitles
+from .files import Alist, TRACKS, SUB, base, create, digest, metadata, subtitles
 
 LIBRARY = Path('/library')
 CONFIG = Path('/run/secrets/pilipala.json')
+PROBE_TIMEOUT = 12
 SKIP = {'@Recycle', '#recycle', '@eaDir', 'extrafanart'}
 
 
@@ -89,7 +89,7 @@ class Pilipala(_PluginBase):
     plugin_name = '本地直放库'
     plugin_desc = '预览电影、剧集和番剧，核对整理落点，在本地生成 STRM、字幕和图文，通知 Jellyfin 并预读新片。'
     plugin_icon = 'scraper.svg'
-    plugin_version = '1.2.3'
+    plugin_version = '1.2.4'
     plugin_author = 'pilipala'
     plugin_config_prefix = 'pilipala_'
     supports_storage_instances = True
@@ -123,8 +123,13 @@ class Pilipala(_PluginBase):
                 CREATE TABLE IF NOT EXISTS control(id INTEGER PRIMARY KEY, scan INTEGER, retry INTEGER, established INTEGER);
                 INSERT OR IGNORE INTO control VALUES(1,0,0,0);
             """)
-            if 'warm_after' not in {r[1] for r in db.execute('PRAGMA table_info(work)')}:
+            columns = {r[1] for r in db.execute('PRAGMA table_info(work)')}
+            if 'warm_after' not in columns:
                 db.execute('ALTER TABLE work ADD COLUMN warm_after REAL')
+            if 'notify' not in columns:
+                db.execute('ALTER TABLE work ADD COLUMN notify TEXT')
+            if 'warm_failures' not in columns:
+                db.execute('ALTER TABLE work ADD COLUMN warm_failures INTEGER NOT NULL DEFAULT 0')
         self.enabled = True
 
     def database(self):
@@ -199,7 +204,7 @@ class Pilipala(_PluginBase):
             with closing(self.database()) as db:
                 alert.retry(db)
                 db.executescript('''BEGIN IMMEDIATE;
-                    UPDATE work SET warm=1 WHERE warm=2;
+                    UPDATE work SET warm=1,warm_failures=0,warm_after=NULL WHERE warm=2;
                     UPDATE control SET scan=scan+1;
                     COMMIT;''')
             self.tick()
@@ -259,7 +264,7 @@ class Pilipala(_PluginBase):
         return file
 
     def jelly(self, path, body=None):
-        with closing(HTTPConnection('127.0.0.1', 8097, timeout=75)) as conn:
+        with closing(HTTPConnection('127.0.0.1', 8097, timeout=75 if body else PROBE_TIMEOUT)) as conn:
             headers = {'Authorization': 'MediaBrowser Token="' + self.cfg['jellyfin_key'] + '"',
                        'Content-Type': 'application/json'}
             conn.request('POST' if body else 'GET', path, json.dumps(body) if body else None, headers)
@@ -267,6 +272,49 @@ class Pilipala(_PluginBase):
                 if response.status not in (200, 204):
                     raise ConnectionError
                 return json.loads(response.read() or b'{}')
+
+    @staticmethod
+    def _ready(db, step):
+        return not db.execute('SELECT 1 FROM backoff WHERE step=? AND until>?', (step, time())).fetchone()
+
+    def _defer(self, db, step):
+        failures, = db.execute("""INSERT INTO backoff VALUES(?,1,?)
+            ON CONFLICT(step) DO UPDATE SET failures=failures+1,until=excluded.until
+            RETURNING failures""", (step, 0 if step == 'probe' else time()+120)).fetchone()
+        if failures == 5:
+            name = '通知' if step == 'notify' else '预读'
+            text = f'本机 Jellyfin {name}连续五次失败，请检查服务。'
+            if not alert.endpoint(self.cfg) or not alert.send(self, text):
+                logger.warning(text)
+
+    def _notify(self, db, path, kind):
+        # A pending creation also covers subsequent metadata or subtitle changes.
+        db.execute("UPDATE work SET notify=coalesce(notify,?) WHERE path=?", (kind, str(path)))
+        if not self._ready(db, 'notify'):
+            return
+        kind, = db.execute('SELECT notify FROM work WHERE path=?', (str(path),)).fetchone()
+        try:
+            self.jelly('/Library/Media/Updated', {'Updates': [{'Path': str(self.local(path)), 'UpdateType': kind}]})
+        except (OSError, HTTPException, ValueError):
+            self._defer(db, 'notify')
+            return
+        db.execute('UPDATE work SET notify=NULL WHERE path=?', (str(path),))
+        db.execute("DELETE FROM backoff WHERE step='notify'")
+
+    def _retry_notifications(self, db):
+        if not self._ready(db, 'notify'):
+            return
+        for key, kind in db.execute('SELECT path,notify FROM work WHERE notify IS NOT NULL').fetchall():
+            if not self.enabled or not self._ready(db, 'notify'):
+                return
+            path = Path(key)
+            try:
+                local = self.local(path)
+                if not local.is_file() or local.stat().st_size != len(self.strm(path)) or local.read_bytes() != self.strm(path):
+                    continue
+            except (OSError, ValueError):
+                continue
+            self._notify(db, path, kind)
 
     def strm(self, path):
         return (self.prefix + quote(str(path.relative_to(self.movies.parent)))).encode()
@@ -327,7 +375,7 @@ class Pilipala(_PluginBase):
         create(local, link)
         # Publication and warming must survive a failed or interrupted scrape.
         if not row['signature']:
-            self.jelly('/Library/Media/Updated', {'Updates': [{'Path': str(local), 'UpdateType': 'Created'}]})
+            self._notify(db, path, 'Created')
             db.execute("UPDATE work SET signature='created' WHERE path=?", (row['path'],))
         if not anime:
             hashes = subtitles(local, tracks, self.cloud, db)
@@ -337,7 +385,7 @@ class Pilipala(_PluginBase):
                              sorted((f.name, f.stat().st_mtime_ns) for f in (show or local.parent).iterdir()
                                     if not f.is_symlink() and f.stem in ('poster', 'tvshow', local.stem + '-poster')))).encode())
         if row['signature'] and stamp != row['signature']:
-            self.jelly('/Library/Media/Updated', {'Updates': [{'Path': str(local), 'UpdateType': 'Modified'}]})
+            self._notify(db, path, 'Modified')
         db.execute('UPDATE work SET signature=?,due=CASE WHEN rev=? THEN NULL ELSE due END,misses=0 WHERE path=?',
                    (stamp, row['rev'], row['path']))
         self.return_tracks(db, path, video, tracks, hashes)
@@ -421,13 +469,33 @@ class Pilipala(_PluginBase):
             logger.info(f'来件目录 {src.parent.name} 的视频和字幕已收完，保留目录及其他附件')
         return landed
 
-    def warm(self, db, full):
-        # Indexing is asynchronous. Never repeat an uncertain read in the same pass.
-        rows = db.execute("""SELECT path,warm_after FROM work WHERE signature IS NOT NULL AND warm=1
-                             AND (warm_after IS NULL OR warm_after<=?)""", (time(),)).fetchall()
-        if not rows:
-            return
-        pending = {r['path']: r for r in rows}
+    def _warm_rows(self, db):
+        return db.execute("""SELECT path,warm_after,warm_failures FROM work WHERE signature IS NOT NULL
+                             AND warm=1 AND notify IS NULL AND (warm_after IS NULL OR warm_after<=?)
+                             ORDER BY warm_after""", (time(),)).fetchall()
+
+    def warm(self, db, full, eligible=None):
+        # A long probe must never own the lock used by intake and publication.
+        with (self.state / 'warm.lock').open('a') as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return
+            if not self.enabled or not self._ready(db, 'warm'):
+                return
+            pending = {r['path']: r for r in self._warm_rows(db) if eligible is None or r['path'] in eligible}
+            if not pending:
+                return
+            try:
+                self._warm(db, full, pending, monotonic()+60)
+            except InterruptedError:
+                return
+            except (OSError, HTTPException, ValueError, KeyError, TypeError):
+                self._defer(db, 'warm')
+            else:
+                db.execute("DELETE FROM backoff WHERE step='warm'")
+
+    def _warm(self, db, full, pending, deadline):
         targets = {self.strm(Path(p)).decode(): p for p in pending}
         local = {str(self.local(Path(p))): p for p in pending}
 
@@ -440,10 +508,12 @@ class Pilipala(_PluginBase):
 
         def done(job):
             pending.pop(job, None)
-            db.execute('UPDATE work SET warm=0, warm_after=NULL WHERE path=?', (job,))
+            db.execute('UPDATE work SET warm=0, warm_after=NULL, warm_failures=0 WHERE path=?', (job,))
 
         start = 0
         while pending:
+            if monotonic() + PROBE_TIMEOUT >= deadline:
+                return
             page = self.jelly('/Items?Recursive=true&IncludeItemTypes=Movie,Episode&Fields=Path,MediaStreams,MediaSources'
                               '&EnableImages=false&EnableUserData=false&SortBy=DateCreated&SortOrder=Descending'
                               f'&StartIndex={start}&Limit=100')
@@ -475,15 +545,32 @@ class Pilipala(_PluginBase):
                     continue
                 # Jellyfin 12.4 probes all versions in one GET. Reserve the
                 # retry for the whole request, settle only verified sources.
+                if monotonic() + 1 + PROBE_TIMEOUT >= deadline:
+                    return
                 sleep(1)
                 if not self.enabled:
                     raise InterruptedError
-                for job, _ in cold:
-                    if pending.pop(job)['warm_after'] is None:
+                if monotonic() + PROBE_TIMEOUT >= deadline:
+                    return
+                batch = {job: pending.pop(job) for job, _ in cold}
+                for job, row in batch.items():
+                    if row['warm_after'] is None or row['warm_failures']:
                         db.execute('UPDATE work SET warm_after=? WHERE path=?', (time() + 1800, job))
                     else:
                         db.execute('UPDATE work SET warm=2, warm_after=NULL WHERE path=?', (job,))
-                result = self.jelly('/Items/' + item['Id'] + '/PlaybackInfo')['MediaSources']
+                try:
+                    result = self.jelly('/Items/' + item['Id'] + '/PlaybackInfo')['MediaSources']
+                except (OSError, HTTPException, ValueError, KeyError, TypeError):
+                    # Only the sources of this PlaybackInfo call wait. Check the index before retrying.
+                    for job, row in batch.items():
+                        n = row['warm_failures']
+                        after = time() + (120, 600)[n] if n < 2 else None
+                        db.execute('UPDATE work SET warm=?,warm_after=?,warm_failures=? WHERE path=?',
+                                   (1 if after else 2, after, n+1, job))
+                    self._defer(db, 'probe')
+                    continue
+                db.execute("DELETE FROM backoff WHERE step='probe'")
+                db.executemany('UPDATE work SET warm_failures=0 WHERE path=?', [(job,) for job in batch])
                 if sources and not unique(result):
                     continue
                 for job, source in cold:
@@ -517,7 +604,8 @@ class Pilipala(_PluginBase):
             self.cache = {}
             try:
                 self.cloud = Alist(self.storage)
-                self.warm(db, full)
+                self._retry_notifications(db)
+                eligible = {r['path'] for r in self._warm_rows(db)}
                 if full:
                     self.scan(db)
                 jobs = db.execute('SELECT * FROM work WHERE due<=?', (int(time()),)).fetchall()
@@ -535,13 +623,19 @@ class Pilipala(_PluginBase):
                                    (None if row['misses'] >= 2 else int(time()) + delay, row['path'], row['rev']))
                 if full:
                     db.execute('UPDATE control SET scan=scan-?, established=1', (full,))
+                if self.cache:
+                    intake.cloud_ok(db, time())
             except InterruptedError:
                 return
             except Exception as error:
-                db.execute('UPDATE control SET retry=?', (int(time()) + 1800,))
-                logger.error(f'本地入库中断，半小时后再试 ({type(error).__name__})')
+                wait = intake.backoff(db, error, time())
+                logger.error(f'本地入库中断，{wait//60} 分钟后再试 ({type(error).__name__})')
+                return
             finally:
                 self.cache.clear()
+        if eligible and self.enabled:
+            with closing(self.database()) as db:
+                self.warm(db, full, eligible)
 
     def collect(self):
         intake.round(self)

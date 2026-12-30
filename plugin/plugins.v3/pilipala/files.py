@@ -12,6 +12,7 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory, TemporaryFile
 from urllib.parse import urlsplit
 
 from app.chain.scraping import ScrapingChain
+from app.modules.filemanager.storages import alist
 from app.schemas.file import FileItem
 from app.sdk.logging import logger
 
@@ -128,6 +129,47 @@ def track_info(path, text, stem=None):
     return (langs or ['und'])[0], dual, forced, 'sdh' in flags, label
 
 
+class CloudError(ConnectionError):
+    def __init__(self, status=None):
+        super().__init__()
+        self.status = status
+
+
+class Alist(alist.Alist):
+    """MP 3.4.0 discards both status codes on failed reads. Keep native pagination and all writes."""
+
+    def _read(self, endpoint, **params):
+        response = alist.RequestUtils(headers=self._Alist__get_header_with_token()).post_res(
+            self._Alist__get_api_url('/api/fs/' + endpoint), json=params)
+        if response is None or response.status_code != 200:
+            raise CloudError(getattr(response, 'status_code', None))
+        try:
+            result = response.json()
+        except ValueError as error:
+            raise CloudError from error
+        if not isinstance(result, dict):
+            raise CloudError
+        if result.get('code') != 200:
+            raise CloudError(result.get('code'))
+        if not isinstance(result.get('data'), dict):
+            raise CloudError
+        return result['data']
+
+    def _list_page(self, path, password, page, per_page, refresh):
+        return self._read('list', path=path, password=password, page=page, per_page=per_page, refresh=refresh)
+
+    def _resolve_download_url(self, fileitem, password=''):
+        if not fileitem.path:
+            return None
+        data = self._read('get', path=fileitem.path, password=password, page=1, per_page=0, refresh=False)
+        url = data.get('raw_url')
+        if not url:
+            url = alist.UrlUtils.adapt_request_url(self._Alist__get_base_url, '/d' + fileitem.path)
+            if url and data.get('sign'):
+                url += '?sign=' + data['sign']
+        return (str(url), data.get('size')) if url else None
+
+
 def fetch_small(storage, item):
     stream = storage.get_stream_url(item)
     if not stream:
@@ -139,7 +181,7 @@ def fetch_small(storage, item):
         conn.request('GET', url._replace(scheme='', netloc='', fragment='').geturl())
         with conn.getresponse() as response:
             if response.status != 200:
-                raise ConnectionError
+                raise CloudError(response.status)
             data = response.read(LIMIT + 1)
             if len(data) != item.size:
                 raise ConnectionError
@@ -244,7 +286,7 @@ def metadata(video, show, root, link=None, fact=None):
     if show:
         required.append(show / 'tvshow.nfo')
 
-    def complete():
+    def complete(required=required):
         posters = [p for p in art.iterdir() if p.stem.lower() in {'poster', video.stem.lower() + '-poster'}
                    and p.suffix.lower() in {'.jpg', '.jpeg', '.png', '.webp'}]
         return posters and all(not p.is_symlink() and p.is_file() and p.stat().st_size for p in required + posters)
@@ -255,7 +297,9 @@ def metadata(video, show, root, link=None, fact=None):
         copy = stage / video.relative_to(art)
         copy.parent.mkdir(parents=True)
         copy.write_bytes(link if link is not None else video.read_bytes())
-        for path in ([stage, copy] if show else [copy]):
+        # A missing episode NFO does not require scraping the entire series again.
+        series_needed = show and not complete([show / 'tvshow.nfo'])
+        for path in ([stage, copy] if series_needed else [copy]):
             entry = FileItem(storage='local', path=str(path), type='dir' if path.is_dir() else 'file',
                              name=path.name, basename=path.stem, extension=path.suffix[1:])
             if not ScrapingChain().scrape_metadata(entry, overwrite=False, recursive=False)[0]:

@@ -433,7 +433,7 @@ def test_missing_index_waits_fifteen_minutes_before_daily_reconciliation():
         assert len(t.reads) == 1
 
 
-def test_failed_read_retries_after_half_hour_without_full_scan():
+def test_local_failed_read_retries_after_two_minutes_without_full_scan():
     with trial() as t:
         t.remote.files[Path(MOVIE)] = 42
         t.send()
@@ -443,7 +443,7 @@ def test_failed_read_retries_after_half_hour_without_full_scan():
         assert len(t.reads) == 1
         t.restart()
         t.reject_probe = False
-        t.advance(1799)
+        t.advance(119)
         assert len(t.reads) == 1
         t.advance(1)
         assert len(t.reads) == 2 and t.row()['warm'] == 0
@@ -946,3 +946,261 @@ def test_upgrade_endpoints_use_stock_auth_and_response_format():
             assert client.post(url+'check', headers=headers).text == '"'+('1'*32)+'"'
             assert client.post(url+'roundtrip', headers=headers).text == '"returned"'
             assert active.call_count == 2
+
+
+def test_local_notify_errors_keep_subtitles_later_strm_and_intake_running():
+    for failure in (TimeoutError, ConnectionRefusedError, 503):
+        with trial() as t, patch.object(plugin, 'HTTPConnection') as http:
+            t.remote.files.update({Path(MOVIE): 42, Path(SHOW): 42})
+            t.sidecar('/incoming/Original.2026.zh.ass', DUAL)
+            t.sidecar('/incoming/Serie.S01E02.srt', TEXT)
+            t.send()
+            t.send(SHOW, '/incoming/Serie.S01E02.mp4')
+            if failure == 503:
+                http.return_value.getresponse.return_value.__enter__.return_value.status = failure
+            else:
+                http.return_value.request.side_effect = failure
+            t.app.jelly = Pilipala.jelly.__get__(t.app)
+            t.advance()
+            assert not t.row('SELECT retry FROM control')[0]
+            assert http.call_count == 1
+            assert t.local().is_file() and t.local(SHOW).is_file()
+            assert t.local().with_suffix('.bilingual.zh.default.ass').read_bytes() == DUAL
+            assert t.local(SHOW).with_suffix('.zh.srt').read_bytes() == TEXT
+            assert len([op for op, _ in t.remote.calls if op == 'move']) == 2
+            t.restart()
+            with patch.object(plugin.intake, 'time', lambda: t.now), patch.object(plugin.intake, '_run') as collect:
+                t.app.collect()
+                collect.assert_called_once()
+            reads = len(t.remote.calls)
+            t.advance(119)
+            assert not t.updates and not t.reads
+            t.advance(1)
+            t.advance()
+            assert {u['Path'] for u in t.updates} == {str(t.local()), str(t.local(SHOW))}
+            assert [u['UpdateType'] for u in t.updates] == ['Created', 'Created']
+            assert len(t.remote.calls) == reads and len(t.reads) == 2
+
+
+def test_local_modified_retry_after_restart_does_not_rescrape_or_repeat_transfer():
+    with trial() as t:
+        t.remote.files[Path(MOVIE)] = 42
+        t.send()
+        t.advance()
+        t.advance()
+        t.sidecar('/incoming/Original.2026.zh.ass', DUAL)
+        t.app.jelly = Mock(side_effect=TimeoutError)
+        t.app.reconcile()
+        assert not t.row('SELECT retry FROM control')[0] and t.app.jelly.call_count == 1
+        count = len(t.remote.calls)
+        t.restart()
+        t.advance(119)
+        assert len(t.updates) == 1
+        t.advance(1)
+        t.advance(60)
+        assert [u['UpdateType'] for u in t.updates] == ['Created', 'Modified']
+        assert len(t.remote.calls) == count and len(t.images) == len(t.reads) == 1
+
+
+def test_local_index_failure_does_not_block_new_publication():
+    with trial() as t:
+        t.remote.files[Path(MOVIE)] = t.remote.files[Path(SHOW)] = 42
+        t.send()
+        t.advance()
+        t.send(SHOW, '/incoming/Episode.mkv')
+        def offline(path, body=None):
+            if path.startswith('/Items?'):
+                raise TimeoutError
+            return t.jelly(path, body)
+        t.app.jelly = offline
+        t.advance()
+        assert t.local(SHOW).is_file() and len(t.updates) == 2
+        assert not t.row('SELECT retry FROM control')[0]
+        t.restart()
+        t.advance(119)
+        assert not t.reads
+        t.advance(1)
+        assert len(t.reads) == 2
+
+
+def test_local_fifth_failure_alerts_once_until_recovery():
+    with trial() as t, patch.object(plugin.alert, 'send', return_value=True) as send:
+        t.remote.files[Path(MOVIE)] = 42
+        t.send()
+        for cycle in range(2):
+            for n in range(1, 8):
+                t.restart()
+                t.app.cfg.update(alert_url='https://example.invalid/hook', alert_format='text')
+                t.app.jelly = Mock(side_effect=TimeoutError('sensitive'))
+                t.advance(120)
+                assert t.app.jelly.call_count == 1
+                assert not t.row('SELECT retry FROM control')[0]
+                assert send.call_count == cycle + int(n >= 5)
+            text = send.call_args.args[1]
+            assert 'Jellyfin' in text and 'sensitive' not in text and Path(MOVIE).stem not in text
+            t.restart()
+            t.advance(120)
+            assert len(t.updates) == cycle + 1
+            if not cycle:
+                t.send(SHOW, '/incoming/Episode.mkv')
+                t.remote.files[Path(SHOW)] = 42
+                t.advance(1)
+
+
+def test_local_probe_timeout_does_not_hold_intake_or_delay_next_video():
+    with trial() as t:
+        for path in (MOVIE, SHOW):
+            t.remote.files[Path(path)] = 42
+            t.send(path, '/incoming/' + Path(path).name)
+        t.advance()
+        slow = '/Items/' + t.index[str(t.local())]['Id'] + '/PlaybackInfo'
+        def probe(path, body=None):
+            if path == slow:
+                with patch.object(plugin.intake, '_run') as collect:
+                    t.app.collect()
+                    collect.assert_called_once()
+                t.reads.append(path)
+                raise TimeoutError
+            return t.jelly(path, body)
+        t.app.jelly = probe
+        t.advance()
+        assert len(t.reads) == 2 and t.reads[0] == slow
+        assert t.row('SELECT count(*) FROM work WHERE warm=0')[0] == 1
+        assert not t.row('SELECT retry FROM control')[0]
+        for delay, count in ((120, 3), (600, 4)):
+            t.restart()
+            t.app.jelly = probe
+            t.advance(delay-1)
+            assert len(t.reads) == count-1
+            t.advance(1)
+            assert t.reads[-1] == slow and len(t.reads) == count
+        t.restart()
+        t.advance(3600)
+        assert len(t.reads) == 4 and t.row('SELECT count(*) FROM work WHERE warm=2')[0] == 1
+        t.app.reconcile()
+        assert t.reads[-1] == slow and len(t.reads) == 5
+        assert not t.row('SELECT count(*) FROM work WHERE warm!=0')[0]
+
+
+def test_local_playback_failed_requests_count_even_with_successful_index():
+    with trial() as t, patch.object(plugin.alert, 'send', return_value=True) as send:
+        for i in range(6):
+            path = MOVIE.replace('Test', f'Fixture{i}')
+            t.remote.files[Path(path)] = 42
+            t.send(path, f'/incoming/Fixture{i}.mkv')
+        t.advance()
+        t.app.cfg.update(alert_url='https://example.invalid/hook', alert_format='text')
+        t.reject_probe = True
+        t.advance()
+        assert len(t.reads) == 6 and send.call_count == 1
+        assert not t.row('SELECT retry FROM control')[0]
+        t.reject_probe = False
+        for item in t.index.values():
+            item['MediaStreams'] = [{'Type': 'Video'}]
+        t.advance(120)
+        assert len(t.reads) == 6 and not t.row('SELECT count(*) FROM work WHERE warm!=0')[0]
+
+
+def test_local_warm_budget_leaves_unstarted_jobs_ready_for_next_round():
+    with trial() as t, patch.object(plugin, 'monotonic', lambda: t.now, create=True):
+        for i in range(10):
+            path = MOVIE.replace('Test', f'Film{i}')
+            t.remote.files[Path(path)] = 42
+            t.send(path, f'/incoming/Film{i}.mkv')
+        t.advance()
+        def clock(path, body=None):
+            if path.endswith('/PlaybackInfo'):
+                t.now += 9
+            return t.jelly(path, body)
+        t.app.jelly = clock
+        plugin.sleep.side_effect = lambda delay: setattr(t, 'now', t.now + delay)
+        for n in range(4):
+            start = t.now
+            t.app.tick()
+            assert t.now-start <= 60
+            if n == 0:
+                assert 0 < len(t.reads) < 10
+                assert t.row('SELECT count(*) FROM work WHERE warm=1 AND warm_after IS NULL')[0] == 10-len(t.reads)
+            if len(t.reads) == 10:
+                break
+            t.now += 60
+        assert len(set(t.reads)) == len(t.reads) == 10
+
+
+def test_cloud_listing_backoff_increases_survives_restart_and_resets():
+    with trial() as t:
+        t.remote.files[Path(MOVIE)] = 42
+        t.send()
+        t.remote.reject['list'] = 500
+        t.now += 61
+        for n, wait in enumerate((120, 600, 1800, 1800), 1):
+            t.app.tick()
+            assert t.row('SELECT retry FROM control')[0] == t.now + wait
+            t.restart()
+            t.advance(wait-1)
+            assert len(t.remote.calls) == n
+            t.now += 1
+        t.remote.reject.clear()
+        t.app.tick()
+        assert t.local().exists() and not t.row('SELECT retry FROM control')[0]
+        t.remote.reject['list'] = 502
+        t.app.reconcile()
+        assert t.row('SELECT retry FROM control')[0] == t.now + 120
+
+
+def test_cloud_listing_preserves_http_status_and_intake_backoff():
+    with trial() as t, patch.object(plugin.intake, 'time', lambda: t.now):
+        for code, wait in [(503, 120), (502, 600), (403, 1800), (429, 1800)]:
+            with patch.object(t.remote, 'post_res', return_value=Mock(status_code=code)) as request:
+                t.app.collect()
+                assert t.row('SELECT retry FROM control')[0] == t.now + wait
+                t.restart()
+                t.advance(wait-1)
+                t.app.collect()
+                assert request.call_count == 1
+                t.now += 1
+        t.app.collect()
+        assert not t.row('SELECT retry FROM control')[0]
+        t.remote.reject['list'] = 429
+        t.app.collect()
+        assert t.row('SELECT retry FROM control')[0] == t.now + 1800
+
+
+def test_cloud_download_backoff_distinguishes_refusal_from_transport():
+    fetch = files.fetch_small
+    for step in ('get', 'cdn'):
+        for code, wait in ((503, 120), (403, 1800), (429, 1800)):
+            with trial() as t, patch.object(files, 'fetch_small', fetch), patch.object(files, 'HTTPSConnection') as conn, \
+                    patch.dict(os.environ, CDN_FROM='old.example.invalid', CDN_TO='cdn.example.invalid'):
+                t.remote.files[Path(MOVIE)] = 42
+                t.sidecar('/incoming/Original.2026.zh.ass', DUAL)
+                if step == 'get':
+                    t.remote.reject['get'] = code
+                stream = conn.return_value.getresponse.return_value.__enter__.return_value
+                stream.status = code
+                t.send()
+                t.advance()
+                assert t.row('SELECT retry FROM control')[0] == t.now + wait
+                assert not t.local().with_suffix('.bilingual.zh.default.ass').exists()
+                t.remote.reject.clear()
+                stream.status, stream.read.return_value = 200, DUAL
+                t.advance(wait)
+                assert t.local().with_suffix('.bilingual.zh.default.ass').read_bytes() == DUAL
+                assert not t.row('SELECT retry FROM control')[0]
+
+
+def test_show_scrape_skips_only_existing_series_art_and_nfo():
+    with trial() as t:
+        show = t.local(SHOW).parent.parent
+        for n in (2, 3, 4, 5):
+            if n == 4:
+                (show / 'poster.jpg').unlink()
+            if n == 5:
+                (show / 'tvshow.nfo').unlink()
+            episode = SHOW.replace('E02', f'E{n:02}')
+            t.remote.files[Path(episode)] = 42
+            t.send(episode, f'/incoming/Serie.S01E{n:02}.mp4')
+            t.advance()
+            assert t.local(episode).with_suffix('.nfo').is_file()
+            assert (show / 'poster.jpg').is_file() and (show / 'tvshow.nfo').is_file()
+            assert t.images.count(show.name) == {2:1, 3:1, 4:2, 5:3}[n]

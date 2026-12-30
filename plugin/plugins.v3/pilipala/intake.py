@@ -12,13 +12,12 @@ import re
 import sqlite3
 import unicodedata
 
-from app.modules.filemanager.storages.alist import Alist
 from app.schemas.file import FileItem
 from app.sdk.config import settings
 from app.sdk.logging import logger
 
 from . import alert, facts
-from .files import create
+from .files import Alist, CloudError, create
 
 EXTRAS = {'trailers', 'featurettes', 'interviews', 'behind the scenes', 'extras', 'deleted scenes', 'scenes'}
 VERSION = '1.2.0'
@@ -31,6 +30,7 @@ def _rules():
 
 def install(db):
     db.executescript("""
+        CREATE TABLE IF NOT EXISTS backoff(step TEXT PRIMARY KEY, failures INTEGER, until REAL);
         CREATE TABLE IF NOT EXISTS intake(
             id TEXT PRIMARY KEY, storage TEXT, src TEXT, stamp TEXT, bundle TEXT, seen REAL,
             status TEXT, reason TEXT, evidence TEXT, plan TEXT, dest TEXT, slot TEXT, actual TEXT,
@@ -777,6 +777,29 @@ def _run(app, db, cloud):
                 raise
 
 
+def cloud_ok(db, now):
+    # Idle queue ticks and local Jellyfin successes cannot clear a cloud failure.
+    db.execute("DELETE FROM backoff WHERE step='cloud'")
+    db.execute('UPDATE control SET retry=0 WHERE retry>0 AND retry<=?', (now,))
+
+
+def backoff(db, error, now):
+    limited = False
+    while error is not None:
+        response = getattr(error, 'response', None)
+        if any(str(getattr(obj, key, None)) in ('403', '429')
+               for obj in (error, response) for key in ('status', 'status_code', 'code')):
+            limited = True
+            break
+        error = error.__cause__
+    count, = db.execute("""INSERT INTO backoff VALUES('cloud',?,0)
+        ON CONFLICT(step) DO UPDATE SET failures=min(3,max(failures+1,excluded.failures))
+        RETURNING failures""", (3 if limited else 1,)).fetchone()
+    wait = (120, 600, 1800)[count-1]
+    db.execute('UPDATE control SET retry=max(retry,?)', (now+wait,))
+    return wait
+
+
 @contextmanager
 def _locked(app):
     if not app.enabled:
@@ -789,7 +812,12 @@ def _locked(app):
         if db.execute('SELECT 1 FROM control WHERE retry>?', (time(),)).fetchone():
             raise Hold('上游退避中，请稍后再试。')
         with facts.batch():
-            yield db
+            try:
+                yield db
+            except CloudError as error:
+                if not db.execute('SELECT 1 FROM control WHERE retry>?', (time(),)).fetchone():
+                    backoff(db, error, time())
+                raise
 
 
 def round(app):
@@ -798,8 +826,10 @@ def round(app):
             try:
                 _run(app, db, Alist(app.storage))
             except Exception as error:
-                db.execute('UPDATE control SET retry=?', (time()+1800,))
-                logger.error(f'取件中断，半小时后复查 ({type(error).__name__})')
+                wait = backoff(db, error, time())
+                logger.error(f'取件中断，{wait//60} 分钟后复查 ({type(error).__name__})')
+            else:
+                cloud_ok(db, time())
     except Hold:
         return
 
@@ -951,16 +981,16 @@ def correct(app, item_id, media_id, kind, season, episodes, remember, *, confirm
                     try:
                         _resume(app, db, cloud, _snapshot(app, cloud), item_id)
                     except Exception as error:
-                        db.execute('UPDATE control SET retry=?', (time()+1800,))
+                        backoff(db, error, time())
                         logger.warning(f'同季待核清单稍后复查 ({type(error).__name__})')
                 return dict(ok=True, status='done' if complete else 'uncertain',
                             message='已核实落点。' if complete else '等待核实落点，请勿重复提交。')
             except Hold as error:
                 _hold(db, item_id, str(error))
                 raise
-            except Exception:
+            except Exception as error:
                 _hold(db, item_id, '整理接口中断，请核对原任务。')
-                db.execute('UPDATE control SET retry=?', (time()+1800,))
+                backoff(db, error, time())
                 raise
     except Hold as error:
         return dict(ok=False, status='hold', message=str(error))
