@@ -7,10 +7,10 @@
         /Android|Mobile|iPhone|iPad|Tablet|Touch|Smart[- ]?TV|Tizen|WebOS|TV Safari|Xbox/i.test(navigator.userAgent)) return;
 
     const players = {
-        IINA: {site: 'https://iina.io/', open: (url, seconds) =>
-            'iina://weblink?url=' + encodeURIComponent(url) + '&mpv_start=' + seconds},
+        IINA: {site: 'https://iina.io/', playlist: true, open: (url, seconds, sid) =>
+            'iina://weblink?url=' + encodeURIComponent(url) + '&mpv_start=' + seconds + '&mpv_sid=' + sid},
         PotPlayer: {site: 'https://potplayer.tv/', open: url => 'potplayer://' + encodeURIComponent(url)},
-        mpv: {site: 'https://mpv.io/installation/', open: url => 'mpv://' + encodeURIComponent(url)}
+        mpv: {site: 'https://mpv.io/installation/', playlist: true, open: url => 'mpv://' + encodeURIComponent(url)}
     };
     const defaults = mac ? ['IINA', 'mpv'] : ['PotPlayer', 'mpv'];
     const storage = 'pilipala.local-player';
@@ -115,11 +115,14 @@
         }, {signal});
 
         function handoff(name, result) {
-            const {video, start, subtitle} = result;
-            if (!video?.startsWith('/local-player/') || !Number.isFinite(start)) throw Error();
+            const {start, subtitle, sid} = result;
             const player = players[name];
+            const target = player.playlist ? result.playlist : result.video;
+            if (!target?.startsWith('/local-player/') || !Number.isFinite(start) ||
+                (sid !== 'auto' && !Number.isInteger(sid))) throw Error();
+            if (name === 'IINA' && result.dolby) status.append('这个版本只有杜比视界画面，IINA 里颜色会偏绿偏紫。');
             if (name !== 'IINA' && start > 0) status.append('上次看到 ' + timestamp(start));
-            if (subtitle?.startsWith('/local-player/')) {
+            if (!player.playlist && subtitle?.startsWith('/local-player/')) {
                 const link = node('a', 'button-link', '下载所选字幕');
                 link.href = subtitle;
                 link.download = subtitle.split('/').pop();
@@ -138,7 +141,7 @@
                 status.append(help);
             }, 3500);
             const link = node('a', '');
-            link.href = player.open(location.origin + video, start);
+            link.href = player.open(location.origin + target, start, sid);
             link.hidden = true;
             document.body.append(link);
             link.click();

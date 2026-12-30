@@ -1,7 +1,7 @@
 import play from './play.js';
 
 const lifetime = 12 * 60 * 60;
-const route = /^\/local-player\/([a-f0-9]{32})\/([\w-]{1,128})\/(\d{10})\/([a-f0-9]{32})\/([a-f0-9]{64})\/(video(?:\.[a-z0-9]{1,8})?|subtitle-\d+\.(?:srt|ass|ssa|vtt))$/;
+const route = /^\/local-player\/([a-f0-9]{32})\/([\w-]{1,128})\/(\d{10})\/([a-f0-9]{32})\/([a-f0-9]{64})\/(video(?:\.[a-z0-9]{1,8})?|subtitle-\d+\.(?:srt|ass|ssa|vtt)|play\.edl)$/;
 
 function assets() {
     if (process.env.LOCAL_PLAYER !== 'on' || !/^[a-f0-9]{64}$/i.test(process.env.LOCAL_PLAYER_KEY || '')) return '';
@@ -18,6 +18,30 @@ async function signed(key, scope, file) {
     return '/local-player/' + scope + '/' + Buffer.from(mac).toString('hex') + '/' + file;
 }
 
+function title(media) {
+    const two = n => String(n).padStart(2, '0');
+    const number = media.Type === 'Episode' && Number.isInteger(media.ParentIndexNumber) && Number.isInteger(media.IndexNumber) ?
+        'S' + two(media.ParentIndexNumber) + 'E' + two(media.IndexNumber) : '';
+    return [media.Type === 'Episode' && media.SeriesName, number, media.Name].filter(Boolean).join(' ')
+        .replace(/[\x00-\x1f\x7f]+/g, ' ') || 'video';
+}
+
+// mpv numbers subtitles in file order, then those from the next stream of the playlist.
+function subtitleId(version, index) {
+    const inner = (version.MediaStreams || []).filter(t => t.Type === 'Subtitle' && !t.IsExternal)
+        .sort((a, b) => a.Index - b.Index);
+    if (sidecar(version, index)) return inner.length + 1;
+    return inner.findIndex(t => t.Index === index) + 1 || 'auto';
+}
+
+// One address for the film, its title and the chosen sidecar. mpv's EDL quotes by byte length.
+function playlist(origin, name, video, sub) {
+    const quote = text => '%' + Buffer.from(text).length + '%' + text;
+    const lines = ['# mpv EDL v0', '!global_tags,title=' + quote(name), quote(origin + video) + ',title=' + quote(name)];
+    if (sub) lines.push('!new_stream', quote(origin + sub));
+    return lines.join('\n') + '\n';
+}
+
 async function select(r, item, source, auth) {
     r.variables.player_auth = auth;
     const access = await play.authorize(r, item, '/_player_check', '');
@@ -26,7 +50,8 @@ async function select(r, item, source, auth) {
     const matches = (media.MediaSources || []).filter(s => s.Id === source);
     if (!access.user.Id || !['Movie', 'Episode'].includes(media.Type) || matches.length !== 1 ||
         !matches[0].Path || !play.download(matches[0].Path, r.variables.library)) return r.return(403);
-    return {user: access.user.Id, version: matches[0], ticks: (media.UserData || {}).PlaybackPositionTicks};
+    return {user: access.user.Id, version: matches[0], ticks: (media.UserData || {}).PlaybackPositionTicks,
+        title: title(media)};
 }
 
 function sidecar(version, index) {
@@ -58,6 +83,10 @@ async function issue(r) {
     const result = {
         video: await signed(key, scope, file),
         subtitle: sub ? await signed(key, scope, sub.file) : null,
+        playlist: await signed(key, scope, 'play.edl'),
+        sid: subtitleId(access.version, data.subtitle),
+        // Without an HDR10 base layer, players lacking Dolby Vision show false colours.
+        dolby: (access.version.MediaStreams || []).some(t => t.Type === 'Video' && t.VideoRangeType === 'DOVI'),
         start: Number.isSafeInteger(access.ticks) && access.ticks > 0 ? access.ticks / 10000000 : 0
     };
     // Only nginx retains the session for fresh Jellyfin checks. No disk state or eviction.
@@ -87,8 +116,16 @@ async function redeem(r) {
     if (!access) return;
     if (access.user !== record.user || access.version.Path !== record.path) return r.return(403);
     if (file === record.file) return play.direct(r, record.path);
-    const sub = record.sub && sidecar(access.version, record.sub.index);
-    if (!sub || sub.file !== file || sub.path !== record.sub.path) return r.return(403);
+    const found = record.sub && sidecar(access.version, record.sub.index);
+    const sub = found && found.path === record.sub.path && found;
+    if (file === 'play.edl') {
+        if (!/^[\w.-]+(?::\d+)?$/.test(r.headersIn.Host || '')) return r.return(400);
+        const key = await signingKey();
+        r.headersOut['Content-Type'] = 'text/plain; charset=utf-8';
+        return r.return(200, playlist('https://' + r.headersIn.Host, access.title,
+            await signed(key, scope, record.file), sub && await signed(key, scope, sub.file)));
+    }
+    if (!sub || sub.file !== file) return r.return(403);
     r.variables.sidecar = sub.path;
     return r.internalRedirect('/_sidecar.' + sub.ext);
 }

@@ -3,7 +3,9 @@
 在电影或单集详情页选好版本和字幕，点播放键旁的「本机播放」。Mac 默认用 [IINA](https://iina.io/)，Windows 默认用 [PotPlayer](https://potplayer.tv/)，两边都能选 [mpv](https://mpv.io/installation/)。第一次选择后，浏览器会记住设置。用旁边的下拉按钮修改。只有勾选「以后点播放都用它打开」，原播放键才会改用本机播放器。
 
 - 需要系统已注册播放器协议，并允许浏览器启动应用。浏览器无法确认启动结果，几秒后仍没打开可按页面提示检查安装。无需额外脚本或本机服务。
-- IINA 会从 Jellyfin 记录的位置接着放。[IINA 链接处理](https://github.com/iina/iina/blob/develop/iina/AppDelegate.swift#L813-L858)和[选项白名单](https://github.com/iina/iina/blob/develop/iina/AppData.swift#L214-L269)允许传入 `mpv_start`。[mpv](https://github.com/mpv-player/mpv/blob/master/demux/demux_mpv.c#L20-L35) 和 PotPlayer 只传播放地址，可按网页显示的上次位置手动跳转。三者均不传标题或外挂字幕参数。选了可用的外挂文本字幕，可点「下载所选字幕」后拖入播放器。
+- IINA 和 mpv 打开的是一个合并地址（[EDL](https://github.com/mpv-player/mpv/blob/master/DOCS/edl-mpv.rst)），里面有片名、影片和所选的外挂文本字幕，字幕自动选中。PotPlayer 只传影片地址，字幕可点「下载所选字幕」后拖进去。
+- IINA 会从 Jellyfin 记录的位置接着放，并选中网页上选的字幕。这两项属于[允许从链接传入的选项](https://github.com/iina/iina/blob/v1.5.0/iina/AppData.swift)，在同一个 IINA 窗口里会留到下一个文件，自己打开别的文件时如从中间开始，退出 IINA 重开即可。[mpv](https://github.com/mpv-player/mpv/blob/master/demux/demux_mpv.c#L20-L35) 和 PotPlayer 可按网页显示的上次位置手动跳转。
+- 只有杜比视界、没有 HDR10 底层的版本，[IINA 还不支持](https://github.com/iina/iina/issues/3573)，颜色会偏绿偏紫，网页会提示。
 - **本机播放进度不会自动同步。** 回到网页可点「标为已看完」。需要同步进度请用 [Jellyfin Desktop](clients.md)。
 
 ## 启用和退回

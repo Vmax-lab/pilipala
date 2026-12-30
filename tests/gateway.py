@@ -183,6 +183,36 @@ class Gateway(unittest.TestCase):
         track['Path'] = '/library/link.srt'
         self.assertEqual(fetch(json.loads(self.issue(subtitle=2)[2])['subtitle'], auth=None)[0], 403)
 
+    def test_local_player_playlist(self):
+        name = '样片, 其一;上'
+        self.jf.item.update(Name=name, SeriesName='示例', ParentIndexNumber=1, IndexNumber=2)
+        self.source['MediaStreams'] = [
+            dict(Index=4, Type='Subtitle', IsExternal=False), dict(Index=3, Type='Subtitle', IsExternal=False),
+            dict(Index=1, Type='Video', VideoRangeType='DOVI'),
+            dict(Index=0, Type='Subtitle', IsExternal=True, IsTextSubtitleStream=True,
+                 Path='/library/sample.srt', Codec='subrip')]
+        quote = lambda text: '%' + str(len(text.encode())) + '%' + text
+        for index, sid in ((0, 3), (3, 1), (4, 2), (-1, 'auto')):
+            data = json.loads(self.issue(subtitle=index)[2])
+            self.assertEqual((data['sid'], data['dolby']), (sid, True))
+            headers = {}
+            status, _, body = fetch(data['playlist'], auth=None, response_headers=headers, Host='media.example.invalid')
+            self.assertEqual(status, 200)
+            self.assertIn('no-store', headers['Cache-Control'])
+            title = quote('示例 S01E02 ' + name)
+            lines = ['# mpv EDL v0', '!global_tags,title=' + title,
+                     quote('https://media.example.invalid' + data['video']) + ',title=' + title]
+            if index == 0:
+                first = data
+                lines += ['!new_stream', quote('https://media.example.invalid' + data['subtitle'])]
+            self.assertEqual(body.decode().splitlines(), lines)
+        self.source['MediaStreams'][-1]['Path'] = '/library/other.srt'
+        self.assertNotIn(b'new_stream', fetch(first['playlist'], auth=None)[2])
+        self.assertEqual(fetch(first['playlist'], auth=None, Host='bad host')[0], 400)
+        self.denied(403, data['playlist'].replace('play.edl', 'play.m3u'), auth=None)
+        self.jf.policy['EnableMediaPlayback'] = False
+        self.denied(403, data['playlist'], auth=None)
+
     def test_local_player_scope_and_expiry(self):
         self.source['MediaStreams'] = [dict(Index=1, Type='Subtitle', IsExternal=True,
             IsTextSubtitleStream=True, Path='/library/sample.ass', Codec='ass')]

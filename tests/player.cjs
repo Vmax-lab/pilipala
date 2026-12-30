@@ -43,7 +43,8 @@ async function fixture(t, width, platform, type = 'Movie', ua = 'Desktop', touch
         if (url.origin !== root) return route.abort();
         if (url.pathname === '/local-player/issue') {
             requests.push([request.headers().authorization, request.postDataJSON()]);
-            return route.fulfill({json:{start:12.75, video,
+            return route.fulfill({json:{start:12.75, video, sid:3, dolby:true,
+                playlist:video.replace('video.mp4','play.edl'),
                 subtitle:video.replace('video.mp4','subtitle-2.srt')}});
         }
         if (/^\/local-player\.(css|js)$/.test(url.pathname))
@@ -89,14 +90,17 @@ for (const [width, platform, type, primary] of [
     await button('打开').click();
     await page.waitForFunction(() => opened.length === 2);
     assert.deepEqual(requests, [['MediaBrowser fixture', {item, source:'v2', subtitle:2}]]);
-    const url = root+video;
+    const url = root+video, edl = url.replace('video.mp4','play.edl');
     assert.deepEqual(await page.evaluate(() => opened), ['web', primary === 'IINA' ?
-        'iina://weblink?url='+encodeURIComponent(url)+'&mpv_start=12.75' : 'potplayer://'+encodeURIComponent(url)]);
+        'iina://weblink?url='+encodeURIComponent(edl)+'&mpv_start=12.75&mpv_sid=3' : 'potplayer://'+encodeURIComponent(url)]);
+    assert.equal(await page.getByText(/只有杜比视界画面/).count(), primary === 'IINA' ? 1 : 0);
     await page.evaluate(() => { window.dispatchEvent(new Event('blur')); window.dispatchEvent(new Event('focus')); });
     await button('标为已看完').click();
     assert.deepEqual(await page.evaluate(() => watched), [['viewer', item]]);
     await fits();
-    assert.ok((await page.getByRole('link', {name:'下载所选字幕'}).getAttribute('href')).endsWith('.srt'));
+    const download = page.getByRole('link', {name:'下载所选字幕'});
+    if (primary === 'IINA') assert.equal(await download.count(), 0);
+    else assert.ok((await download.getAttribute('href')).endsWith('.srt'));
     await page.reload();
     await play.click();
     await page.waitForFunction(() => opened.length === 1);
@@ -109,7 +113,7 @@ for (const [width, platform, type, primary] of [
     await play.waitFor();
     await button('播放').click();
     await page.waitForFunction(() => opened.length > 0);
-    assert.deepEqual(await page.evaluate(() => opened), ['mpv://'+encodeURIComponent(url)]);
+    assert.deepEqual(await page.evaluate(() => opened), ['mpv://'+encodeURIComponent(edl)]);
     const link = page.getByRole('link', {name:/官网/});
     assert.equal(await link.isVisible(), false);
     if (width === 320) {
