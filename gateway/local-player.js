@@ -1,0 +1,236 @@
+// Jellyfin Web owns navigation, version selection and account state.
+(() => {
+    const mac = /^Mac/.test(navigator.platform);
+    if (window !== window.top || 'NativeShell' in window ||
+        (!mac && !/^Win/.test(navigator.platform)) || (mac && navigator.maxTouchPoints) ||
+        navigator.userAgentData?.mobile || matchMedia('(pointer: coarse)').matches ||
+        /Android|Mobile|iPhone|iPad|Tablet|Touch|Smart[- ]?TV|Tizen|WebOS|TV Safari|Xbox/i.test(navigator.userAgent)) return;
+
+    const players = {
+        IINA: {site: 'https://iina.io/', playlist: true, open: (url, seconds, sid) =>
+            'iina://weblink?url=' + encodeURIComponent(url) + '&mpv_start=' + seconds + '&mpv_sid=' + sid},
+        PotPlayer: {site: 'https://potplayer.tv/', open: url => 'potplayer://' + encodeURIComponent(url)},
+        mpv: {site: 'https://mpv.io/installation/', playlist: true, open: url => 'mpv://' + encodeURIComponent(url)}
+    };
+    const defaults = mac ? ['IINA', 'mpv'] : ['PotPlayer', 'mpv'];
+    const storage = 'pilipala.local-player';
+    function preference() {
+        try {
+            const value = JSON.parse(localStorage.getItem(storage));
+            if (defaults.includes(value?.name)) return value;
+        } catch (_) { /* Storage can be disabled. */ }
+    }
+
+    function node(tag, className, text) {
+        const el = document.createElement(tag);
+        el.className = className;
+        if (text) el.textContent = text;
+        if (tag === 'button') el.type = 'button';
+        return el;
+    }
+
+    function settings(current, onOpen) {
+        const dialog = node('dialog', 'local-picker');
+        dialog.setAttribute('aria-label', '本机播放');
+        const label = node('label', '', '播放器');
+        const select = node('select', 'emby-select');
+        select.setAttribute('aria-label', '播放器');
+        for (const name of defaults) select.add(new Option(name, name));
+        select.value = current?.name || defaults[0];
+        label.append(select);
+        const always = node('label', 'local-option');
+        const checkbox = node('input', '');
+        checkbox.type = 'checkbox';
+        checkbox.checked = current?.always === true;
+        always.append(checkbox, '以后点播放都用它打开');
+        const cancel = node('button', 'emby-button button-flat', '取消');
+        const open = node('button', 'emby-button raised button-submit', '打开');
+        cancel.onclick = () => dialog.close();
+        open.onclick = () => {
+            const value = {name:select.value, always:checkbox.checked};
+            try { localStorage.setItem(storage, JSON.stringify(value)); } catch (_) { /* This launch only. */ }
+            dialog.close();
+            onOpen(value.name);
+        };
+        dialog.append(label, always, node('p', '', '本机播放进度不会自动同步。'), cancel, open);
+        dialog.onclose = () => dialog.remove();
+        document.body.append(dialog);
+        dialog.showModal();
+        return dialog;
+    }
+
+    function timestamp(seconds) {
+        const minutes = Math.floor(seconds / 60);
+        return minutes + ':' + String(Math.floor(seconds % 60)).padStart(2, '0');
+    }
+
+    function attach(page, play, api, viewer, item, signal) {
+        const controls = node('span', 'local-controls');
+        const launch = node('button', 'emby-button button-flat detailButton local-launch');
+        const icon = node('span', 'material-icons detailButton-icon open_in_new');
+        icon.setAttribute('aria-hidden', 'true');
+        launch.append(icon, '本机播放');
+        const choose = node('button', 'emby-button button-flat detailButton local-choose');
+        choose.setAttribute('aria-label', '选择播放器');
+        choose.title = '选择播放器';
+        choose.append(node('span', 'material-icons expand_more'));
+        controls.append(launch, choose);
+        play.after(controls);
+        const status = node('div', 'local-status');
+        status.setAttribute('role', 'status');
+        // Keep the action row's width independent of long fallback messages.
+        (play.closest('.detailRibbon') || play.parentElement).after(status);
+
+        let dialog, timeout, pending, away, active;
+        function valid() {
+            return !signal.aborted && window.ApiClient === api && api.getCurrentUserId() === viewer;
+        }
+
+        function returned() {
+            if (!active || !away || document.hidden || !valid()) return;
+            active = false;
+            // A protocol confirmation can briefly blur the browser even if no app is installed.
+            if (performance.now() - away > 1500) clearTimeout(timeout);
+            away = 0;
+            status.querySelector('.local-help')?.remove();
+            const done = node('button', 'emby-button button-flat', '标为已看完');
+            done.onclick = async () => {
+                if (!valid()) return;
+                done.disabled = true;
+                try {
+                    await api.markPlayed(viewer, item.Id);
+                    done.textContent = '已看完';
+                } catch (_) {
+                    done.disabled = false;
+                    done.textContent = '重试标为已看完';
+                }
+            };
+            status.prepend(done);
+        }
+        window.addEventListener('blur', () => { away = performance.now(); }, {signal});
+        window.addEventListener('focus', returned, {signal});
+        document.addEventListener('visibilitychange', () => {
+            if (document.hidden) away = performance.now();
+            else returned();
+        }, {signal});
+
+        function handoff(name, result) {
+            const {start, subtitle, sid} = result;
+            const player = players[name];
+            const target = player.playlist ? result.playlist : result.video;
+            if (!target?.startsWith('/local-player/') || !Number.isFinite(start) ||
+                (sid !== 'auto' && !Number.isInteger(sid))) throw Error();
+            if (name === 'IINA' && result.dolby) status.append('这个版本只有杜比视界画面，IINA 里颜色会偏绿偏紫。');
+            if (name !== 'IINA' && start > 0) status.append('上次看到 ' + timestamp(start));
+            if (!player.playlist && subtitle?.startsWith('/local-player/')) {
+                const link = node('a', 'button-link', '下载所选字幕');
+                link.href = subtitle;
+                link.download = subtitle.split('/').pop();
+                status.append(link);
+            }
+            away = 0;
+            active = true;
+            timeout = setTimeout(() => {
+                if (away || !valid()) return;
+                const help = node('span', 'local-help', '若未打开，请允许浏览器启动应用，或');
+                const site = node('a', 'button-link', '到官网下载 ' + name);
+                site.href = player.site;
+                site.rel = 'noopener noreferrer';
+                site.target = '_blank';
+                help.append(site);
+                status.append(help);
+            }, 3500);
+            const link = node('a', '');
+            link.href = player.open(location.origin + target, start, sid);
+            link.hidden = true;
+            document.body.append(link);
+            link.click();
+            link.remove();
+        }
+
+        async function open(name) {
+            if (pending || !valid()) return;
+            active = false;
+            clearTimeout(timeout);
+            status.replaceChildren();
+            pending = true;
+            launch.disabled = choose.disabled = true;
+            try {
+                const versions = item.MediaSources || [];
+                const selected = page.querySelector('.selectSource')?.value;
+                const source = selected || (versions.length === 1 && versions[0].Id);
+                if (!source) throw Error();
+                const subtitle = Number(page.querySelector('.selectSubtitles')?.value ?? -1);
+                const headers = {'Content-Type': 'application/json'};
+                api.setRequestHeaders(headers);
+                const response = await fetch('/local-player/issue', {
+                    method: 'POST', credentials: 'omit', cache: 'no-store', redirect: 'error', headers,
+                    body: JSON.stringify({item:item.Id, source, subtitle}), signal
+                });
+                if (!response.ok) throw Error();
+                const result = await response.json();
+                if (valid()) handoff(name, result);
+            } catch (_) {
+                if (valid()) status.textContent = '无法获取播放链接，请检查登录状态和播放权限。';
+            } finally {
+                pending = false;
+                launch.disabled = choose.disabled = false;
+            }
+        }
+
+        choose.onclick = () => { dialog = settings(preference(), open); };
+        launch.onclick = () => {
+            const current = preference();
+            if (current) open(current.name);
+            else choose.click();
+        };
+        play.addEventListener('click', event => {
+            const current = preference();
+            if (current?.always !== true || !valid()) return;
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            open(current.name);
+        }, {capture:true, signal});
+        signal.addEventListener('abort', () => {
+            clearTimeout(timeout);
+            dialog?.close();
+            controls.remove();
+            status.remove();
+        });
+    }
+
+    let view;
+    function refresh() {
+        const params = /^#\/details\?(.+)$/.exec(location.hash);
+        const query = new URLSearchParams(params?.[1]);
+        const id = query.get('id');
+        const page = params && document.querySelector('.itemDetailPage:not(.hide)');
+        const play = page?.querySelector('.mainDetailButtons .btnPlay:not(.hide)');
+        const api = window.ApiClient;
+        const viewer = play && api?.getCurrentUserId();
+        if (view && view.play === play && view.id === id && view.viewer === viewer) return;
+        view?.controller.abort();
+        view = null;
+        if (!viewer || !/^[a-f0-9]{32}$/.test(id) || 'NativeShell' in window ||
+            document.documentElement.classList.contains('layout-tv') ||
+            (query.has('serverId') && query.get('serverId') !== api.serverId())) return;
+
+        const controller = new AbortController();
+        view = {play, id, viewer, controller};
+        api.getItem(viewer, id).then(item => {
+            if (!controller.signal.aborted && item.Id === id && ['Movie', 'Episode'].includes(item.Type))
+                attach(page, play, api, viewer, item, controller.signal);
+        }).catch(() => { /* Leave Jellyfin's play button untouched. */ });
+    }
+    // Jellyfin caches detail pages and populates their buttons after viewshow.
+    const observer = new MutationObserver(refresh);
+    function navigate() {
+        observer.disconnect();
+        if (location.hash.startsWith('#/details?'))
+            observer.observe(document.body, {subtree:true, childList:true, attributes:true, attributeFilter:['class']});
+        refresh();
+    }
+    window.addEventListener('hashchange', navigate);
+    document.addEventListener('viewshow', navigate, true);
+    navigate();
+})();

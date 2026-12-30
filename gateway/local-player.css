@@ -1,0 +1,92 @@
+.mainDetailButtons:has(.local-controls) {
+    flex-wrap: wrap;
+}
+
+.local-controls, .local-status {
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: wrap;
+    vertical-align: middle;
+}
+
+.local-controls .detailButton, .local-status button, .local-picker button,
+.local-picker select, .local-option, .local-status a {
+    min-width: 44px;
+    min-height: 44px;
+    box-sizing: border-box;
+}
+
+.local-controls .detailButton {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-direction: row;
+    gap: .35em;
+    width: auto;
+    padding: 0 .4em;
+    margin: 0;
+    white-space: nowrap;
+    font-size: 1em;
+}
+
+.local-status {
+    display: flex;
+    justify-content: flex-end;
+    gap: .35em .75em;
+    margin-inline: 3.3%;
+    font-size: .95em;
+}
+
+.local-status a, .local-status button {
+    white-space: nowrap;
+}
+
+.local-status:empty {
+    display: none;
+}
+
+.local-picker {
+    box-sizing: border-box;
+    width: min(21em, 94vw);
+    max-width: 100%;
+    padding: 1.25em;
+    border: 0;
+    border-radius: .6em;
+    color: #fff;
+    background: #202124;
+    color-scheme: dark;
+    font: inherit;
+}
+
+.local-picker::backdrop {
+    background: rgb(0 0 0 / 60%);
+}
+
+.local-picker select {
+    display: block;
+    width: 100%;
+    margin: .6em 0;
+    font: inherit;
+}
+
+.local-picker p {
+    opacity: .8;
+    margin: .5em 0 1em;
+}
+
+.local-option, .local-status a {
+    display: inline-flex;
+    align-items: center;
+    gap: .5em;
+}
+
+.local-status a {
+    color: inherit;
+    text-decoration: underline;
+}
+
+.local-controls button:focus-visible, .local-status button:focus-visible,
+.local-status a:focus-visible, .local-picker :focus-visible {
+    outline: 2px solid currentColor;
+    outline-offset: -2px;
+}

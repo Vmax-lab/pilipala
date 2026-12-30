@@ -123,6 +123,29 @@ function clientSource(s, id, token, formats) {
     });
 }
 
+async function authorize(r, id, base, query) {
+    const me = await r.subrequest(base + '/Users/Me', query);
+    if (me.status !== 200) return r.return(me.status >= 400 ? me.status : 502);
+    const user = JSON.parse(me.responseText);
+    const policy = user.Policy;
+    if (!policy || policy.IsDisabled || policy.EnableMediaPlayback !== true) return r.return(403);
+    const detail = await r.subrequest(base + '/Items/' + id, query);
+    if (detail.status !== 200) return r.return(detail.status >= 400 ? detail.status : 502);
+    const item = JSON.parse(detail.responseText);
+    if (item.Id !== id.replace(/-/g, '').toLowerCase() || item.PlayAccess === 'None') return r.return(403);
+    return {user, item};
+}
+
+async function direct(r, path) {
+    const url = download(path, r.variables.library);
+    if (!url) return r.return(502);
+    const reply = await ngx.fetch(url, {headers: {'User-Agent': r.variables.player}});
+    if (reply.status !== 302) return r.return(reply.status >= 400 ? reply.status : 502);
+    const safe = link(reply.headers.get('Location'), r.variables.to_cdn);
+    if (safe) return r.return(302, safe);
+    return r.return(502);
+}
+
 function info(r) {
     if (r.method !== 'GET' && r.method !== 'POST') return nativeRequest(r);
     return redirect(r, true);
@@ -134,15 +157,10 @@ async function redirect(r, playback) {
     if (!/^[a-f0-9-]+$/i.test(id)) return r.return(400);
     try {
         const query = r.variables.args || '';
-        const me = await r.subrequest('/_check/Users/Me', query);
-        if (me.status !== 200) return r.return(me.status >= 400 ? me.status : 502);
-        const user = JSON.parse(me.responseText);
-        const policy = user.Policy;
-        if (!policy || policy.IsDisabled || policy.EnableMediaPlayback !== true) return r.return(403);
-        const detail = await r.subrequest('/_check/Items/' + id, query);
-        if (detail.status !== 200) return r.return(detail.status >= 400 ? detail.status : 502);
-        const item = JSON.parse(detail.responseText);
-        if (item.Id !== id.replace(/-/g, '').toLowerCase() || item.PlayAccess === 'None') return r.return(403);
+        const access = await authorize(r, id, '/_check', query);
+        if (!access) return;
+        const user = access.user;
+        const item = access.item;
         const sources = item.MediaSources || [];
         if (/^\/Videos\/[^/]+\/[^/]+\/Subtitles\//i.test(r.uri)) return subtitle(r, sources);
         let body = {};
@@ -182,16 +200,11 @@ async function redirect(r, playback) {
             return r.return(200, JSON.stringify(result));
         }
         if (selected.length !== 1) return r.return(404);
-        const url = download(selected[0].Path, r.variables.library);
-        if (!url) return r.return(502);
-        const reply = await ngx.fetch(url, {headers: {'User-Agent': r.variables.player}});
-        if (reply.status !== 302) return r.return(reply.status >= 400 ? reply.status : 502);
-        const safe = link(reply.headers.get('Location'), r.variables.to_cdn);
-        if (safe) return r.return(302, safe);
+        return await direct(r, selected[0].Path);
     } catch (_) {
         // Do not log the exception. It can contain a credential or a signed URL.
     }
     r.return(502);
 }
 
-export default {redirect, info, checkRedirect};
+export default {redirect, info, checkRedirect, authorize, direct, download, localText};
