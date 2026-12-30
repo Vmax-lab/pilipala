@@ -12,7 +12,7 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 1' INT TERM
-COPYFILE_DISABLE=1 tar -C gateway -cf - nginx.conf.template play.js probe.sh probe_playback.py |
+COPYFILE_DISABLE=1 tar -C gateway -cf - nginx.conf.template play.js sso.js probe.sh probe_playback.py |
     docker run --rm -i --network none -v "$templates:/tmpl" --entrypoint tar "$nginx" -xf - -C /tmpl
 docker run --rm -i --network none -v "$templates:/tmpl:ro" --entrypoint sh "$nginx" < tests/probe-busybox.sh
 docker run --rm -i --network none -v "$library:/library" --entrypoint sh "$nginx" <<'SUBS'
@@ -26,7 +26,7 @@ ln -s sample.srt link.srt
 ln -s 'A & B' link
 SUBS
 id=$(docker run -d --network none -v "$templates:/etc/nginx/templates:ro" -v "$library:/library:ro" \
-    -e NGINX_ENVSUBST_OUTPUT_DIR=/etc/nginx -e OPENLIST_ORIGIN=http://127.0.0.1:5244 \
+    -e MEDIA_SSO=auto -e NGINX_ENVSUBST_OUTPUT_DIR=/etc/nginx -e OPENLIST_ORIGIN=http://127.0.0.1:5244 \
     -e STRM_PREFIX=http://127.0.0.1:9003/d/lab/media/ \
     -e CDN_FROM=origin.example.invalid -e CDN_TO=video.example.invalid "$nginx")
 docker run --rm -i --network "container:$id" "$python" python -IB - -v < tests/gateway.py ||

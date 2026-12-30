@@ -18,11 +18,30 @@ http {
         "~(?s)^(?<login_prefix>.{8}).{8}$" $login_prefix;
         default $binary_remote_addr;
     }
+    map "${MEDIA_SSO}" $sso_mode {
+        default off;
+        auto auto;
+        manual manual;
+    }
+    map $http_cookie $sso_finish {
+        default 0;
+        "~(?:^|; *)__Host-media-sso=f\.[A-Za-z0-9_-]{43}(?:;|$)" 1;
+    }
+    map $sso_mode $sso_script {
+        off "";
+        default '<script defer src="/sso.js" data-auto="$sso_mode" data-finish="$sso_finish"></script>';
+    }
     map "$request_method:$uri" $login_key {
         default "";
+        ~^GET:/sso/(login|pair)$ $login_client;
         ~*^POST:/(?:emby/)?(?:Users/(?:AuthenticateByName|AuthenticateWithQuickConnect|[^/]+/Authenticate)|QuickConnect/Authorize)/?$ $login_client;
     }
     limit_req_zone $login_key zone=login:1m rate=10r/m;
+    map "$request_method:$uri" $sso_key {
+        default "";
+        ~^POST:/sso/(callback|finish|ack)$ "$login_client:$uri";
+    }
+    limit_req_zone $sso_key zone=sso:1m rate=10r/m;
     log_format timing '$status $request_time';
     access_log /dev/stdout timing;
     server_tokens off;
@@ -53,7 +72,36 @@ http {
         real_ip_header X-Forwarded-For;
         real_ip_recursive off;
         limit_req zone=login burst=5 nodelay;
+        limit_req zone=sso burst=5 nodelay;
         limit_req_status 429;
+        location = /sso.js {
+            if ($sso_mode = off) { return 404; }
+            alias /etc/nginx/templates/sso.js;
+            default_type application/javascript;
+            add_header Cache-Control "no-store" always;
+        }
+        location ~ ^/sso/(login|pair|callback|finish|ack)$ {
+            absolute_redirect off;
+            if ($sso_mode = off) { return 303 /web/?password=1; }
+            client_max_body_size 2k;
+            proxy_pass http://127.0.0.1:8098;
+            proxy_pass_request_headers off;
+            proxy_set_header Host $http_host;
+            proxy_set_header Cookie $http_cookie;
+            proxy_set_header Content-Type $content_type;
+            proxy_set_header Origin $http_origin;
+            proxy_set_header Sec-Fetch-Dest $http_sec_fetch_dest;
+            proxy_set_header X-Media-SSO $http_x_media_sso;
+            proxy_redirect off;
+            proxy_read_timeout 30s;
+            proxy_intercept_errors on;
+            error_page 502 503 504 = @password;
+        }
+        location @password {
+            absolute_redirect off;
+            add_header Cache-Control "no-store" always;
+            return 303 /web/?password=1&reason=failed;
+        }
         set $library "${STRM_PREFIX}";
         set $to_cdn "${CDN_TO}";
         proxy_http_version 1.1;
@@ -81,6 +129,7 @@ http {
             internal;
             proxy_pass http://127.0.0.1:8097/;
             proxy_set_header Host $http_host;
+            proxy_set_header Cookie "";
             proxy_set_header X-Real-IP $remote_addr;
             proxy_set_header X-Forwarded-For $remote_addr;
             proxy_set_header X-Forwarded-Proto https;
@@ -98,6 +147,7 @@ http {
         location / {
             proxy_pass http://127.0.0.1:8097;
             proxy_set_header Host $http_host;
+            proxy_set_header Cookie "";
             proxy_set_header X-Real-IP $remote_addr;
             proxy_set_header X-Forwarded-For $remote_addr;
             proxy_set_header X-Forwarded-Proto https;
@@ -111,6 +161,13 @@ http {
             sub_filter_types application/json;
             sub_filter_once off;
             sub_filter $library '/';
+            location ~ ^/web/(index\.html)?$ {
+                proxy_pass http://127.0.0.1:8097;
+                proxy_hide_header Cache-Control;
+                add_header Cache-Control "private, no-store" always;
+                add_header Referrer-Policy "no-referrer" always;
+                sub_filter '</head>' '$sso_script</head>';
+            }
             location ~* ^/Items/[^/]+/PlaybackInfo/?$ {
                 client_body_buffer_size 1m;
                 add_header Cache-Control "private, no-store" always;
