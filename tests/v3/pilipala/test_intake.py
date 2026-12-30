@@ -1413,3 +1413,85 @@ def test_intake_range_recheck_after_existing_episode_removed():
             else:
                 arrive(pair)
             assert cloud.moves == 2 and not intake.held(app)
+
+
+def test_intake_streaming_tags_require_adjacent_web_source():
+    from app.plugins.pilipala import rules
+    host = Mock()
+    host.search.multi.return_value = []
+    host.search.total_results = host.search.total_pages = 0
+    host.search.page = 1
+    show = dict(SHOW, genre_ids=[18], countries=['GB'])
+    picked = SimpleNamespace(media_source='themoviedb', media_id='91', tmdb_id=None, title='Demo', year='2024',
+                             type=SimpleNamespace(name='TV'))
+    meta = SimpleNamespace(name='Demo', year=2024, type=None, begin_season=1, media_id=None, episode_list=[1],
+                           resource_team='TestGroup')
+    with patch.object(facts, 'TmdbApi', return_value=host), patch.object(facts, 'MediaChain') as chain, \
+            patch.object(facts, 'MetaInfoPath', return_value=meta), patch.object(facts, '_complete', return_value=show):
+        chain.return_value.recognize_media.return_value = picked
+        def check(tag):
+            name = f'Demo.S01.2160p.{tag}.DDP5.1.Atmos.DV.HDR.H.265-TestGroup'
+            path = f'{name}/Demo.S01E01.First.Night.2160p.{tag}.DDP5.1.Atmos.DV.HDR.H.265-TestGroup.mkv'
+            files = [File(path, 2, '1')]
+            row, = rules.judge(files, facts.gather(files), [])
+            return row
+
+        for tag in ('AMZN.WEB-DL', 'nf_WEBRip', 'DSNP WEB', 'WEB-DL.ATVP'):
+            row = check(tag)
+            assert row.action == 'episode' and row.episodes == (1,) and row.root == 'series', row
+        def edition(release):
+            path = f'Demo.S01.1080p.BluRay.x264-{release}[pack]/Demo.S01E01.1080p.BluRay.x264-TestGroup.mkv'
+            files = [File(path, 2, '1')]
+            return rules.judge(files, facts.gather(files), [])[0]
+        assert edition('TestGroup').action == 'episode'
+        assert edition('Different').action == 'hold'
+        for tag in ('AMZN', 'AMZN.BluRay', 'AMZN.Lake.WEB', 'AMZN.2024.WEB', 'XAMZN.WEB',
+                    'AMZNX.WEB', 'AMZN.WEBSTER', 'FakeCode.WEB-DL', 'AMZN.WEB-DL.Unlisted'):
+            row = check(tag)
+            assert row.action == 'hold' and '片名里还有' in row.reason, row
+
+
+def test_facts_year_narrowing_uses_premiere_and_protects_numeric_titles():
+    host = Mock()
+    query = host.search
+    query.page = 1
+
+    def broad(**kwargs):
+        query.total_pages, query.total_results = 6, 103
+        return [dict(media_type='movie', id=1)]
+
+    def movie(**kwargs):
+        if 'release_year' not in kwargs:
+            return broad()
+        assert kwargs['release_year'] == 2024
+        query.total_pages = query.total_results = 1
+        return [dict(id=91)]
+
+    def no_tv(**kwargs):
+        assert kwargs['release_year'] == 2024
+        query.total_pages = query.total_results = 0
+        return []
+
+    query.multi.side_effect = broad
+    query.movies.side_effect = movie
+    query.tv_shows.side_effect = no_tv
+
+    def candidates(title, path):
+        entry = {}
+        matches = facts._candidates(host, facts._search, title, Path(path), ('movie', 91), entry)
+        return matches, entry
+
+    for title, path in [('Demo', 'Demo.2024/Demo.2024.1080p.mkv'),
+                        ('Signal 2047', 'Signal.2047/Signal.2047.2024.mkv'), ('1991', '1991.2024.mkv')]:
+        matches, entry = candidates(title, path)
+        assert matches == {('movie', 91)} and entry.get('require_mp') and not entry.get('error'), entry
+    query.movies.reset_mock()
+    for title, path in [('1991', '1991.1080p.mkv'), ('Signal 2047', 'Signal.2047/Signal.2047.mkv'),
+                        ('Demo', 'Demo.2023/Demo.2024.mkv'), ('Demo', 'Demo S01E2024.mkv'),
+                        ('Demo', 'Demo [tmdbid=2024].mkv')]:
+        matches, entry = candidates(title, path)
+        assert not matches and entry['error'] == facts.TOO_MANY, entry
+    query.movies.assert_not_called()
+    query.movies.side_effect = broad
+    matches, entry = candidates('Demo', 'Demo.2024.mkv')
+    assert not matches and entry['error'] == facts.TOO_MANY, entry

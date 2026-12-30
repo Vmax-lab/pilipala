@@ -9,10 +9,15 @@ from pathlib import Path
 import re
 
 from app.chain.media import MediaChain
+from app.domain.meta.streamingplatform import StreamingPlatforms
 from app.modules.themoviedb.tmdbapi import TmdbApi
 from app.schemas.types import MediaSource
 from app.sdk.config import settings
 from app.sdk.media import MetaInfoPath
+
+from . import rules
+
+_PLATFORMS = frozenset(code.casefold() for code, _ in StreamingPlatforms.STREAMING_PLATFORMS if code)
 
 
 def _check(ok):
@@ -50,9 +55,10 @@ def batch():
 def _search(api, title, kind=None, year=None):
     results = []
     page = 1
+    movie_filter = {'year': year}
     while True:
         if kind == 'movie':
-            rows = api.search.movies(term=title, year=year, page=page)
+            rows = api.search.movies(term=title, page=page, **movie_filter)
         elif kind == 'episode':
             rows = api.search.tv_shows(term=title, release_year=year, page=page)
         else:
@@ -61,6 +67,10 @@ def _search(api, title, kind=None, year=None):
         _check(isinstance(rows, list) and api.search.page == page and type(pages) is int and
                pages >= 0 and type(api.search.total_results) is int and (rows or pages <= 1))
         if pages > 5:
+            # TMDB's year includes later releases. Our film identity uses the original premiere.
+            if kind == 'movie' and year and page == 1 and 'year' in movie_filter:
+                movie_filter = {'release_year': year}
+                continue
             return None  # A broad query is not a broken page.
         results.extend(rows)
         if page >= pages:
@@ -78,12 +88,13 @@ def _candidates(api, search, title, path, picked, entry):
     if rows is not None:
         return {('movie' if r['media_type'] == 'movie' else 'episode', int(r['id']))
                 for r in rows if r['media_type'] in ('movie', 'tv')}
-    years = set(re.findall(r'(?<!\d)(?:19|20)\d\d(?!\d)', str(path.with_suffix(''))))
-    if len(years) == 1:
+    year = rules.search_year(str(path.with_suffix('')), title)
+    if year:
+        entry['search_year'] = year
         entry['require_mp'] = True
         narrowed = set()
         for kind in ('movie', 'episode'):
-            rows = search(api, title, kind, int(next(iter(years))))
+            rows = search(api, title, kind, year)
             if rows is None:
                 break
             narrowed.update((kind, int(r['id'])) for r in rows)
@@ -183,6 +194,9 @@ def gather(files):
             team = getattr(meta, 'resource_team', None)
             if isinstance(team, str) and team.strip() and team in path.stem:
                 entry['release_team'] = team
+            platforms = _PLATFORMS.intersection(re.findall(r'[^\W_]+', str(path).casefold()))
+            if platforms:
+                entry['platforms'] = sorted(platforms)
             title = meta.name
             key = (title, meta.year, meta.type, meta.begin_season, meta.media_id)
             if key not in recognized:

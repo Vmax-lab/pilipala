@@ -274,6 +274,13 @@ def _identity(c):
     return c["kind"], c["media_id"]
 
 
+def search_year(stem, title):
+    """Exclude the search title, TMDB IDs and episode numbers before narrowing a broad query."""
+    text, _, _ = _title_text(_normal(stem), {"title": title})
+    years = set(_YEAR.findall(_outside_episodes(_ID.sub(_blank, text))))
+    return int(years.pop()) if len(years) == 1 else None
+
+
 def _candidates(stem, entry, override):
     _require(not entry.get("retry"), "上游资料未取全，请稍后重试。")
     tags = set(map(int, _ID.findall(stem)))
@@ -289,7 +296,8 @@ def _candidates(stem, entry, override):
         season = _season(text)
         years = set(map(int, _YEAR.findall(_outside_episodes(text))))
         allowed = {candidate["year"], candidate.get("season_years", {}).get(str(season))}
-        if years - allowed:
+        # The complete catalog title may contain a number that the host parsed as a year.
+        if years - allowed or (not override and entry.get("search_year") and entry["search_year"] not in years):
             continue
         found.append((candidate, text, season, pending))
     return found
@@ -617,7 +625,23 @@ _EDITION = re.compile(r"(?<![a-z0-9])(?:hdr(?:10)?|uhd|dv|dvd(?:rip)?|bdremux|re
                       r"|全\d*集|年番|第" + _NUM + r"クール|[上下]半[部季]")
 
 
-def _check_title(path, stem, text, candidate, end):
+def _release_prefix(prefix, stem, entry):
+    codes = entry.get("platforms")
+    if codes:
+        platform = "(?:" + "|".join(map(re.escape, codes)) + ")"
+        web = r"web(?:[. _-]?dl|rip)?"
+        pair = rf"(?<![^\W_])(?:{platform}[. _-]+{web}|{web}[. _-]+{platform})(?![^\W_])"
+        # Blanking a title or bracket must not manufacture two adjacent release tags.
+        prefix = re.sub(pair, lambda m: _blank(m) if m[0] == stem[m.start():m.end()] else m[0], prefix)
+    team = entry.get("release_team")
+    if team:
+        # A release group following the codec at the end of a directory, also identified on the file.
+        prefix = re.sub(r"(?<![a-z0-9])(?:[hx]\.?26[45]|av1|hevc|avc)-" +
+                        re.escape(_normal(team)) + r"(?= */)", _blank, prefix)
+    return re.sub(r"(?<![a-z0-9])(?:ddp?|truehd)(?:[. _-]?\d\.\d)?[. _-]atmos(?![a-z0-9])", _blank, prefix)
+
+
+def _check_title(path, stem, text, candidate, end, entry):
     # A type conflict counts even in a tag, alias, directory or episode title.
     conflict = _LIVE if 16 in candidate.get("genre_ids", []) else _ANIMATED
     extra = conflict.search(stem)
@@ -631,7 +655,7 @@ def _check_title(path, stem, text, candidate, end):
 
         text = re.sub(r"[^/]+(?=/)", title_field, text)
         text = re.sub(r"\[[^\[\]/]*\]", title_field, text)
-        prefix = _outside_episodes(text)[:end]
+        prefix = _release_prefix(_outside_episodes(text)[:end], stem, entry)
         for marker in (_EDITION, _SEGMENT, _SEASON, _TECH, _NO_NUMBER, _SPECIAL, _LIVE, _ANIMATED):
             prefix = re.sub(marker, _blank, prefix)
         if _marker(prefix.rsplit("/", 1)[-1]):  # NCED_EP05 names a bonus for episode 5.
@@ -663,7 +687,7 @@ def _video(path, stem, ext, entry, memory):
         if release and release.keys:
             end = len(release.pattern[0])
         # An arc retained from a catalog alias is already checked by _resolve.
-        _check_title(path, stem, text, candidate, None if pending else end)
+        _check_title(path, stem, text, candidate, None if pending else end, entry)
     _require(not pending or not label or override, "别名带有未核实的分段和附加标记。")
     if label == "unresolved":
         _require(override and override["kind"] == "extra", "特典或附加内容的用途待核。")
