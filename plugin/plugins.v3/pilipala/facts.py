@@ -172,6 +172,11 @@ def _complete(api, kind, identity, lookup):
     return media
 
 
+def by_id(kind, identity):
+    """An explicit library ID uses the same default season map as intake."""
+    return _complete(TmdbApi(), kind, identity, _detail)
+
+
 def gather(files):
     """The host caches TMDB responses. These additional caches live only for this batch and locale."""
     session = _session.get()

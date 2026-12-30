@@ -204,7 +204,9 @@ def _plan(app, db, row, package, verdict, entry):
 
 
 def publication(db, path):
-    row = db.execute("SELECT plan FROM intake WHERE dest=? AND status='done'", (str(path),)).fetchone()
+    row = db.execute("SELECT plan FROM intake WHERE dest=? AND status='done' AND slot IS NOT NULL", (str(path),)).fetchone()
+    if not row:
+        row = db.execute('SELECT plan FROM manual WHERE path=? AND plan IS NOT NULL', (str(path),)).fetchone()
     return json.loads(row[0]) if row else None
 
 
@@ -220,11 +222,59 @@ def receipt(db, src, dest):
     return row['status'] == 'done' and json.loads(row['plan'])['action'] != 'extra'
 
 
-def scannable(db, path, baseline):
+def _library_plan(app, path, lookup):
+    root = next(k for k, p in _roots(app).items() if path.is_relative_to(p))
+    parts = path.relative_to(_roots(app)[root]).parts
+    movie = root == 'movie'
+    _require(len(parts) == (2 if movie else 3), '请核对作品目录和季目录。')
+    found = re.search(r'\[tmdbid=([1-9]\d{0,9})\]$', parts[0])
+    _require(found and parts[0].casefold().count('[tmdbid=') == 1, '请在作品目录末尾标明唯一的 [tmdbid=编号]。')
+    identity = int(found[1])
+    kind = 'movie' if movie else 'episode'
+    plan = dict(action=kind, kind=kind, root=root, media_id=identity)
+    if not movie:
+        matches = list(re.finditer(r'(?i)(?:^|[ ._-])S(\d+)E(\d+)(?:-E(\d+))?(?=$|[ ._-])', path.stem))
+        _require(len(matches) == 1, '请标明唯一的季集号，例如 S01E02。')
+        number, first, last = matches[0].groups()
+        season = int(number)
+        episodes = [int(first)] + ([int(last)] if last else [])
+        _require(parts[1] == f'Season {season:02}' and episodes[0] > 0 and
+                 (not last or episodes[1] == episodes[0]+1) and
+                 not re.match(r'(?i)[ ._-]+E?\d{1,3}\b', path.stem[matches[0].end():]),
+                 '请核对季目录和集号。')
+        if root == 'anime':
+            tag = f'S{season:02}E{episodes[0]:02}' + (f'-E{episodes[1]:02}' if last else '')
+            _require(re.search(' ' + tag + r'(?: - .+)?$', path.stem), '请按番剧季集格式命名。')
+        plan.update(season=season, episodes=episodes)
+    data = lookup(kind, identity)
+    _require(data and (data['kind'], data['media_id']) == (kind, identity), '作品编号未核实。')
+    if not movie:
+        table = data['seasons'][str(season)]
+        ids = [table[str(n)] for n in episodes]
+        _require(all(type(i) is int and i > 0 for i in ids) and len(set(ids)) == len(ids), '季集未核实。')
+        plan.update(episode_ids=ids, countries=data.get('countries', []))
+    return plan
+
+
+def scannable(db, path, baseline, *, app=None, lookup=None):
     row = db.execute('SELECT status,plan FROM intake WHERE dest=? AND slot IS NOT NULL', (str(path),)).fetchone()
     if row:
+        db.execute('DELETE FROM manual WHERE path=?', (str(path),))
         return row['status'] == 'done' and json.loads(row['plan'])['action'] != 'extra'
-    return baseline or db.execute('SELECT 1 FROM work WHERE path=?', (str(path),)).fetchone() is not None
+    if baseline or db.execute('SELECT 1 FROM work WHERE path=?', (str(path),)).fetchone():
+        return True
+    if not app or any(part.casefold() in EXTRAS for part in path.parent.parts):
+        return False
+    key = app.storage, str(path)
+    try:
+        plan = _json(_library_plan(app, path, lookup))
+        reason = None
+    except Exception as error:
+        plan = None
+        reason = str(error) if isinstance(error, Hold) else '作品编号或季集尚未核实，请核对后重新扫描。'
+        alert.hold(db, 'manual-' + sha256(str(path).encode()).hexdigest())
+    db.execute('INSERT OR REPLACE INTO manual VALUES(?,?,?,?)', (*key, plan, reason))
+    return plan is not None
 
 
 def rename(app, data):
@@ -518,7 +568,7 @@ def _versions(app, db, cloud, plan, current):
             matched.add(path.name)
 
     recorded = set()
-    for record in db.execute("SELECT dest,plan FROM intake WHERE storage=? AND status='done'", (app.storage,)):
+    for record in db.execute("SELECT dest,plan FROM intake WHERE storage=? AND status='done' AND slot IS NOT NULL", (app.storage,)):
         old = json.loads(record['plan'])
         path = Path(record['dest'])
         recorded.add(path)
@@ -556,7 +606,7 @@ def _existing(app, db, cloud, evidence):
             if match:
                 kind = 'movie' if root == 'movie' else 'episode'
                 catalog[kind, int(match[1])].add((root, folder.name))
-    for row in db.execute("SELECT plan FROM intake WHERE storage=? AND status='done'", (app.storage,)):
+    for row in db.execute("SELECT plan FROM intake WHERE storage=? AND status='done' AND slot IS NOT NULL", (app.storage,)):
         plan = json.loads(row[0])
         if plan['action'] in ('episode', 'movie'):
             catalog[plan['action'], plan['media_id']].add((plan['root'], Path(plan['dest']).parts[0]))
@@ -906,6 +956,11 @@ def held(app):
                               status=row['status'] if row['status'] in ('hold', 'retry', 'blocked') else 'uncertain',
                               reason=row['reason'] or '等待核实移动结果。', mp=entry.get('mp'),
                               candidates=entry.get('candidates', [])))
+        for path, reason in db.execute('SELECT path,reason FROM manual WHERE storage=? AND reason IS NOT NULL',
+                                       (app.storage,)):
+            key = 'manual-' + sha256(path.encode()).hexdigest()
+            items.append(dict(id=key, item_id=key, path=path, reason=reason, status='manual',
+                              rememberable=False, candidates=[]))
         for path, in db.execute('SELECT path FROM work WHERE warm=?', (WARM_BLOCKED,)):
             key = 'blocked-' + sha256(path.encode()).hexdigest()
             items.append(dict(id=key, item_id=key, path=path, reason=BLOCKED, status='blocked',

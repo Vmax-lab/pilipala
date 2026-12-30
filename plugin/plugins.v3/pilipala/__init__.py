@@ -6,6 +6,9 @@ import re
 import sqlite3
 from collections import Counter, defaultdict
 from contextlib import closing
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
+from functools import cache
 from http.client import HTTPConnection, HTTPException
 from pathlib import Path
 from time import monotonic, sleep, time
@@ -23,7 +26,7 @@ from app.sdk.media import MetaInfoPath, resolve_media_identity
 from app.sdk.plugin import _PluginBase
 from app.sdk.queries import list_transfer_history
 
-from . import alert, intake
+from . import alert, intake, retire
 from .acceptance import verify
 from .files import Alist, CloudError, TRACKS, SUB, base, blocked, create, digest, metadata, subtitles
 
@@ -89,7 +92,7 @@ class Pilipala(_PluginBase):
     plugin_name = '本地直放库'
     plugin_desc = '预览电影、剧集和番剧，核对整理落点，在本地生成 STRM、字幕和图文，通知 Jellyfin 并预读新片。'
     plugin_icon = 'scraper.svg'
-    plugin_version = '1.2.6'
+    plugin_version = '1.2.7'
     plugin_author = 'pilipala'
     plugin_config_prefix = 'pilipala_'
     supports_storage_instances = True
@@ -116,6 +119,7 @@ class Pilipala(_PluginBase):
         with closing(self.database()) as db:
             db.execute(alert.TABLE)
             intake.install(db)
+            retire.install(db)
             db.execute(TRACKS)
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS work(path TEXT PRIMARY KEY, src TEXT, size INTEGER, due INTEGER,
@@ -209,23 +213,79 @@ class Pilipala(_PluginBase):
             else:
                 yield path, entry
 
+    @staticmethod
+    def _morning():
+        now = datetime.now(ZoneInfo(str(settings.TZ)))
+        return (now.hour, now.minute) == (7, 20)
+
     def reconcile(self):
         if self.enabled:
             with closing(self.database()) as db:
                 alert.retry(db)
-                db.executescript('''BEGIN IMMEDIATE;
-                    UPDATE work SET warm=1,warm_failures=0,warm_after=NULL WHERE warm=2;
-                    UPDATE control SET scan=scan+1;
-                    COMMIT;''')
+                db.execute('BEGIN IMMEDIATE')
+                if self._morning():
+                    db.execute('UPDATE work SET warm=1,warm_failures=0,warm_after=NULL WHERE warm=2')
+                db.execute('UPDATE control SET scan=scan+1')
+                db.commit()
             self.tick()
 
-    def scan(self, db):
+    def scheduled(self):
+        if datetime.now(ZoneInfo(str(settings.TZ))).hour in (7, 13, 19):
+            self.reconcile()
+        else:
+            self.quick()
+
+    def quick(self):
+        if self.enabled:
+            with closing(self.database()) as db:
+                db.execute('UPDATE discovery SET quick=quick+1')
+            self.tick()
+
+    def retirement(self):
+        with closing(self.database()) as db:
+            return retire.review(self, db)
+
+    def confirm_retirement(self, key):
+        with closing(self.database()) as db:
+            return retire.confirm(self, db, key)
+
+    def scan(self, db, *, quick=False):
         established, = db.execute("SELECT established FROM control").fetchone()
-        for root in self.roots:
-            for path, item in self.walk(root):
-                if self.video(path) and intake.scannable(db, path, not established and root in (self.movies, self.shows)):
+        lookup = cache(intake.facts.by_id)
+        known = set()
+        if quick:
+            known.update(Path(r[0]) for r in db.execute('SELECT path FROM folders WHERE storage=?', (self.storage,)))
+            for name, in db.execute('SELECT path FROM work'):
+                path = Path(name)
+                if self.video(path):
+                    known.add(self.movies.parent / Path(*path.relative_to(self.movies.parent).parts[:2]))
+        directories = {p for root in self.roots for p, item in self.entries(root).items() if item.type == 'dir'}
+        for folder in sorted(directories - known) if quick else self.roots:
+            for path, item in self.walk(folder):
+                root = next(r for r in self.roots if path.is_relative_to(r))
+                if not self.video(path):
+                    continue
+                restored = retire.returning(self, db, path)
+                baseline = not established and not quick and root in (self.movies, self.shows)
+                if restored or intake.scannable(db, path, baseline, app=self, lookup=lookup):
                     db.execute("""INSERT INTO work(path,size,due,warm) VALUES(?,?,0,?)
-                               ON CONFLICT(path) DO UPDATE SET due=coalesce(due,0),misses=0""", (str(path), item.size, established))
+                               ON CONFLICT(path) DO UPDATE SET due=coalesce(due,0),misses=0""",
+                               (str(path), item.size, 1 if restored else established))
+                    if restored:
+                        db.execute('DELETE FROM retired WHERE storage=? AND path=?', (self.storage, str(path)))
+
+        if not self.enabled:
+            raise InterruptedError
+        db.execute('BEGIN IMMEDIATE')
+        db.execute('DELETE FROM folders WHERE storage=?', (self.storage,))
+        db.executemany('INSERT INTO folders VALUES(?,?)', [(self.storage, str(p)) for p in directories])
+        db.commit()
+        for name, in db.execute('SELECT path FROM manual WHERE storage=? AND reason IS NOT NULL',
+                                (self.storage,)).fetchall():
+            path = Path(name)
+            if (not quick and path not in self.cache.get(path.parent, {})) or (
+                    quick and not any(path.is_relative_to(d) for d in directories)):
+                db.execute('DELETE FROM manual WHERE storage=? AND path=?', (self.storage, name))
 
     def assignments(self, db, jobs, full):
         sources = {Path(row['src']).parent for row in jobs if row['src']}
@@ -242,7 +302,7 @@ class Pilipala(_PluginBase):
         if subs:
             history = [(Path(r[0]), Path(r[1]), None) for r in db.execute("""
                 SELECT coalesce(i.original_src,w.src,w.path),w.path FROM work w
-                LEFT JOIN intake i ON i.dest=w.path AND i.status='done'""")]
+                LEFT JOIN intake i ON i.dest=w.path AND i.status='done' AND i.slot IS NOT NULL""")]
             # An unprocessed video can still own the track, even on a partial sweep.
             history.extend(pending)
             if full:
@@ -372,11 +432,19 @@ class Pilipala(_PluginBase):
         if anime and (not fact or len(path.relative_to(self.anime).parts) != 3):
             raise ValueError
         local.parent.mkdir(parents=True, exist_ok=True)
+        manual = db.execute('SELECT 1 FROM manual WHERE storage=? AND path=?', (self.storage, str(path))).fetchone()
+        if manual:
+            tracks = []  # Never relocate incoming tracks on behalf of a manual library addition.
         tracks.extend(sidecars[path.stem])
         if anime:
             # The first scan must see this version's verified NFO and sidecars.
             if not metadata(local, show, self.state, link, fact):
+                if manual:
+                    db.execute('UPDATE manual SET reason=? WHERE storage=? AND path=?',
+                               ('图文与番剧编号或季集未核实，请检查后重新核对。', self.storage, str(path)))
                 raise ValueError
+            if manual:
+                db.execute('UPDATE manual SET reason=NULL WHERE storage=? AND path=?', (self.storage, str(path)))
             hashes = subtitles(local, tracks, self.cloud, db)
         create(local, link)
         # Publication and warming must survive a failed or interrupted scrape.
@@ -522,6 +590,30 @@ class Pilipala(_PluginBase):
         alert.hold(db, 'blocked-' + digest(job.encode()))
         return False
 
+    def _viewer_busy(self, db):
+        # Store no identities or titles. A missing session after active playback
+        # starts a conservative two minutes of quiet, even across a restart.
+        try:
+            sessions = self.jelly('/Sessions')
+            if not isinstance(sessions, list) or any(not isinstance(s, dict) for s in sessions):
+                raise ValueError
+            active = any(s.get('NowPlayingItem') is not None for s in sessions)
+            recent = 0
+            for session in sessions:
+                stamp = session.get('LastPlaybackCheckIn')
+                if stamp:
+                    dt = datetime.fromisoformat(stamp)
+                    recent = max(recent, (dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).timestamp())
+        except (OSError, HTTPException, ValueError, TypeError, OverflowError):
+            active, recent = True, 0
+        previous = db.execute('SELECT active,until FROM viewer WHERE id=1').fetchone()
+        was_active, until = previous
+        if not active:
+            until = max(until, recent + 120 if recent else 0, time() + 120 if was_active else 0)
+        if (active, until) != tuple(previous):
+            db.execute('UPDATE viewer SET active=?,until=? WHERE id=1', (active, until))
+        return active or time() < until
+
     def _warm(self, db, full, pending, deadline):
         cloud = Alist(self.storage)
         targets = {self.strm(Path(p)).decode(): p for p in pending}
@@ -592,7 +684,8 @@ class Pilipala(_PluginBase):
                 sleep(1)
                 if not self.enabled:
                     raise InterruptedError
-                if monotonic() + PROBE_TIMEOUT >= deadline:
+                if (monotonic() + PROBE_TIMEOUT >= deadline or self._viewer_busy(db)
+                        or not self.enabled or monotonic() + PROBE_TIMEOUT >= deadline):
                     return
                 for job, source in cold[:]:
                     if not self._can_probe(db, cloud, job):
@@ -657,16 +750,26 @@ class Pilipala(_PluginBase):
             self.cache = {}
             try:
                 self.cloud = Alist(self.storage)
+                retire.maintain(self, db, LIBRARY, time())
                 self._retry_notifications(db)
                 eligible = {r['path'] for r in self._warm_rows(db)}
-                if full:
-                    self.scan(db)
-                jobs = db.execute('SELECT * FROM work WHERE due<=?', (int(time()),)).fetchall()
+                quick, = db.execute('SELECT quick FROM discovery').fetchone()
+                if full or quick:
+                    if full:
+                        db.execute('DELETE FROM retire_plan')
+                    self.scan(db, quick=not full)
+                    if not db.execute('SELECT 1 FROM retire_plan').fetchone():
+                        retire.stage(self, db, time(), quick=not full)
+                else:
+                    retire.advance(self, db, LIBRARY, time())
+                waiting = retire.replacements(db)
+                jobs = [r for r in db.execute('SELECT * FROM work WHERE due<=?', (int(time()),))
+                        if r['path'] not in waiting]
                 tracks = self.assignments(db, jobs, full)
                 folders = {}
                 for row in jobs:
                     if not self.enabled:
-                        return
+                        raise InterruptedError
                     try:
                         self.publish(db, row, tracks[Path(row['path'])], folders)
                     except (FileNotFoundError, FileExistsError, ValueError) as error:
@@ -674,13 +777,19 @@ class Pilipala(_PluginBase):
                         delay = 300 if not row['misses'] else 1800
                         db.execute('UPDATE work SET misses=misses+1,due=? WHERE path=? AND rev=?',
                                    (None if row['misses'] >= 2 else int(time()) + delay, row['path'], row['rev']))
+                if not self.enabled:
+                    raise InterruptedError
                 if full:
                     db.execute('UPDATE control SET scan=scan-?, established=1', (full,))
+                if quick:
+                    db.execute('UPDATE discovery SET quick=quick-?', (quick,))
                 if self.cache:
                     intake.cloud_ok(db, time())
             except InterruptedError:
+                db.execute("DELETE FROM retire_plan WHERE state!='review'")
                 return
             except Exception as error:
+                db.execute("DELETE FROM retire_plan WHERE state!='review'")
                 wait = intake.backoff(db, error, time())
                 logger.error(f'本地入库中断，{wait//60} 分钟后再试 ({type(error).__name__})')
                 return
@@ -699,7 +808,7 @@ class Pilipala(_PluginBase):
                 {'id': 'PilipalaQueue', 'name': '直放入库待办',
                  'trigger': CronTrigger(second=10, timezone=settings.TZ), 'func': self.tick},
                 {'id': 'PilipalaCheck', 'name': '直放库对账',
-                 'trigger': CronTrigger(hour=7, minute=20, timezone=settings.TZ), 'func': self.reconcile}]
+                 'trigger': CronTrigger(hour='6-23', minute=20, timezone=settings.TZ), 'func': self.scheduled}]
 
     def get_form(self):
         return [{'component': 'VSwitch', 'props': {'model': 'enabled', 'label': '启用本地直放库'}}], {'enabled': False}

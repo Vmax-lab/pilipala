@@ -3,7 +3,7 @@ import re
 from pathlib import Path
 from typing import Annotated, Literal
 
-from fastapi import Depends, HTTPException, Response
+from fastapi import BackgroundTasks, Depends, HTTPException, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.api.deps import get_current_active_superuser
@@ -27,6 +27,11 @@ class Correction(BaseModel):
 class Revocation(BaseModel):
     model_config = ConfigDict(extra='forbid', strict=True)
     memory_id: Identifier
+
+
+class Retirement(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True)
+    batch_id: Identifier
 
 
 def get_page(app):
@@ -116,6 +121,7 @@ def get_api(app):
             return dict(enabled=False, items=[], memories=[])
         from . import intake
         return dict(enabled=True, items=[_item(app, row) for row in intake.held(app)],
+                    retirement=app.retirement(),
                     memories=[_select(m, 'id scope actor created_at version') for m in intake.memories(app)])
 
     def correct(pick: Correction, user=admin):
@@ -133,10 +139,19 @@ def get_api(app):
             reply['memory'] = _select(result['memory'], 'scope affected next')
         return reply
 
+    def rescan(background: BackgroundTasks, user=admin):
+        _actor(app, user)
+        background.add_task(app.reconcile)
+        return dict(ok=True, message='已提交完整核对。若发现缺失，至少 60 秒后复查。')
+
+    def retire(request: Retirement, user=admin):
+        _actor(app, user)
+        return app.confirm_retirement(request.batch_id)
+
     def revoke(request: Revocation, user=admin):
         actor = _actor(app, user)
         from . import intake
         return _select(intake.revoke(app, request.memory_id, actor), 'ok message')
 
     return [{'path': '/' + handler.__name__, 'endpoint': handler, 'methods': [method], 'auth': 'bear'}
-            for handler, method in [(held, 'GET'), (correct, 'POST'), (revoke, 'POST')]]
+            for handler, method in [(held, 'GET'), (correct, 'POST'), (revoke, 'POST'), (retire, 'POST'), (rescan, 'POST')]]

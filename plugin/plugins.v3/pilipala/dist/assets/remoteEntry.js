@@ -293,11 +293,11 @@ const Page = {
     }
     function item(row) {
       const renamed = row.original_path && row.original_path !== row.path
-      if (row.status === 'blocked') {
+      if (row.status === 'blocked' || row.status === 'manual') {
         return h('article', { key: row.item_id }, [
           box('pp-row', [
             box('pp-name', [h('strong', row.path), h('small', row.reason)]),
-            h('span', { class: 'pp-tag' }, '已屏蔽'),
+            h('span', { class: 'pp-tag' }, row.status === 'manual' ? '库内待核' : '已屏蔽'),
           ]),
         ])
       }
@@ -365,6 +365,7 @@ const Page = {
         h('header', [
           h('h2', '待核番剧' + (data?.enabled ? ' · ' + data.items.length : '')),
           box('pp-actions', [
+            data?.enabled && button('立即核对', () => submit('rescan', {}), '', state.busy),
             button('刷新', refresh, '', state.busy),
             props.show_switch && button('设置', () => emit('switch'), '', state.busy),
             button('关闭', () => emit('close')),
@@ -374,12 +375,18 @@ const Page = {
         (!data || !state.current) && state.error && h('p', { role: 'alert' }, state.error),
         data && !data.enabled && note('本地直放库已停用。'),
         data?.enabled && h('fieldset', { disabled: state.busy }, [
+          data.retirement && h('article', [
+            h('h3', '待确认下架 · ' + data.retirement.works.length + ' 部'),
+            h('p', { class: 'pp-warning' }, '超过 10 部或单库的 20%，本批已暂停。确认后将复查云盘，只隔离本地文件，保留 30 天。'),
+            h('ul', { class: 'pp-affected' }, data.retirement.works.map(work => h('li', work))),
+            button('确认下架', () => submit('retire', { batch_id: data.retirement.id }), 'pp-primary'),
+          ]),
           (data.items.length > 0 || state.query) && h('input', {
             type: 'search', placeholder: '查文件、发行组或原因', 'aria-label': '查找待核文件',
             value: state.query, onInput: e => { open(null); state.query = e.target.value },
           }),
           ...items.map(item),
-          !items.length && note(query ? '没有匹配的文件。' : '目前没有待核文件。'),
+          !items.length && !data.retirement && note(query ? '没有匹配的文件。' : '目前没有待核文件。'),
           data.memories.length > 0 && memories(data.memories),
         ]),
       ])

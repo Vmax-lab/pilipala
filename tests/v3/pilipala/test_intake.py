@@ -477,9 +477,12 @@ def test_intake_roots_and_unregistered_anime():
     with fixture() as (app, cloud), closing(app.database()) as db:
         assert app.roots == (app.movies, app.shows, app.anime)
         assert app.local(Path(DST)) == plugin.LIBRARY/'Anime'/Path(REL).with_suffix('.strm')
-        with patch.object(app, 'walk', lambda root: [(Path(DST), item(DST))] if root == app.anime else []):
+        cloud.files[DST] = item(DST)
+        app.cache, app.cloud = {}, cloud
+        with patch.object(facts, 'by_id', return_value=None):
             app.scan(db)
             assert not db.execute("SELECT path FROM work").fetchone()
+            assert [r['path'] for r in intake.held(app)] == [DST]
         for bad in ('/lib/Series', '/lib/Series/Anime', '/in/Anime', '/lib/../Anime', 'Anime'):
             plugin.CONFIG.write_text(json.dumps(dict(app.cfg, anime=bad)))
             try:

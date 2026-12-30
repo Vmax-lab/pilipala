@@ -87,6 +87,8 @@ def test_multi_source_warm_by_path_and_id_only_one_request_per_episode():
         sources[3]['MediaStreams'] = streams
         reads = []
         def index(url):
+            if url == '/Sessions':
+                return []
             if url.startswith('/Items?'):
                 assert 'MediaSources' in url
                 return dict(Items=[dict(Id='3', Path=str(t.local(paths[3])), MediaSources=sources,

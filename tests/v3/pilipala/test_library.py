@@ -187,12 +187,17 @@ class Trial:
         return self.scraped, 'fake'
 
     def jelly(self, path, body=None):
+        if path == '/Sessions':
+            return []
         if path.startswith('/Items?'):
             rows = [] if self.not_indexed else list(self.index.values())
             return {'Items': rows, 'TotalRecordCount': len(rows)}
         if path == '/Library/Media/Updated':
             self.updates.extend(body['Updates'])
             for u in body['Updates']:
+                if u['UpdateType'] == 'Deleted':
+                    self.index.pop(u['Path'], None)
+                    continue
                 self.index.setdefault(u['Path'], dict(Path=u['Path'], Id=str(len(self.index)), MediaStreams=[]))
             return {}
         assert path.endswith('/PlaybackInfo')
@@ -437,7 +442,8 @@ def test_missing_index_waits_fifteen_minutes_before_daily_reconciliation():
         t.not_indexed = False
         t.advance()
         assert not t.reads
-        t.app.reconcile()
+        with patch.object(t.app, '_morning', return_value=True):
+            t.app.reconcile()
         assert len(t.reads) == 1
 
 
@@ -1086,7 +1092,8 @@ def test_local_probe_timeout_does_not_hold_intake_or_delay_next_video():
         t.restart()
         t.advance(3600)
         assert len(t.reads) == 4 and t.row('SELECT count(*) FROM work WHERE warm=2')[0] == 1
-        t.app.reconcile()
+        with patch.object(t.app, '_morning', return_value=True):
+            t.app.reconcile()
         assert t.reads[-1] == slow and len(t.reads) == 5
         assert not t.row('SELECT count(*) FROM work WHERE warm!=0')[0]
 
@@ -1158,6 +1165,8 @@ def test_paged_warm_350_ordinary_ticks_one_timeout():
                 pages.append(start)
                 t.now += 1
                 return dict(Items=items[start:start+100], TotalRecordCount=len(items))
+            if path == '/Sessions':
+                return []
             attempts.append((path, t.now, tick))
             if path == failed and failed not in t.reads:
                 t.reads.append(path)
@@ -1268,7 +1277,16 @@ def test_paged_warm_daytime_reconciliation_schedule():
     with trial() as t:
         check = next(s for s in t.app.get_service() if s['id'] == 'PilipalaCheck')
         fields = {f.name: str(f) for f in check['trigger'].fields}
-        assert (fields['hour'], fields['minute']) == ('7', '20')
+        assert (fields['hour'], fields['minute']) == ('6-23', '20')
+        with patch.object(plugin, 'datetime') as clock, patch.object(t.app, 'reconcile') as full, \
+                patch.object(t.app, 'quick') as quick:
+            for hour in range(6,24):
+                clock.now.return_value.hour = hour
+                check['func']()
+                assert full.called == (hour in (7,13,19))
+                assert quick.called != full.called
+                full.reset_mock()
+                quick.reset_mock()
 
 
 def test_missing_show_does_not_block_publication_warming_or_daily_recovery():

@@ -24,7 +24,7 @@ IGNORE = dict(item_id='rev|a', media_id=0, kind='ignore', season=None, episodes=
 
 @contextmanager
 def review(admin=True, user_id=25, **fields):
-    app = SimpleNamespace(enabled=True, movies=Path('/media/Movies'), shows=Path('/media/Shows'),
+    app = SimpleNamespace(enabled=True, retirement=lambda: None, movies=Path('/media/Movies'), shows=Path('/media/Shows'),
                           anime=Path('/media/Anime'))
     row = dict(path='[星组] 云灯环线/OVA 01.mkv', status='hold', candidates=[SHOW], storage='private',
                mp=dict(kind='episode', media_id=97, season=1, episodes=[1]), **PICK)
@@ -52,6 +52,18 @@ def review(admin=True, user_id=25, **fields):
             assert client.get('/held').status_code == 401
             principal.is_active = True
             yield client, app, intake
+
+
+def test_release_retire_admin_only_and_server_batch():
+    with review(False) as (client, _, _):
+        assert client.post('/retire', json={'batch_id': 'x'}).status_code == 403
+    with review() as (client, app, _):
+        app.retirement = lambda: dict(id='abc', works=['Sample'])
+        app.confirm_retirement = Mock(return_value={'ok':True, 'message':'等待复查'})
+        assert client.get('/held').json()['retirement']['id'] == 'abc'
+        assert client.post('/retire', json={'batch_id':'abc','path':'/tmp'}).status_code == 422
+        assert client.post('/retire', json={'batch_id':'abc'}).json()['ok']
+        app.confirm_retirement.assert_called_once_with('abc')
 
 
 def test_review_admin_and_disabled():
@@ -201,3 +213,12 @@ def test_review_candidate_types_pairs_and_extras():
         assert client.post('/correct', json=dict(extra, season=9)).status_code == 409
         assert client.post('/correct', json=extra).json()['ok']
         intake.correct.assert_called_once_with(app, 'rev|a', 97, 'extra', 0, [], False, actor='25', confirm=None)
+
+
+def test_release_admin_immediate_full_scan():
+    with review(False) as (client, _, _):
+        assert client.post('/rescan', json={}).status_code == 403
+    with review() as (client, app, _):
+        app.reconcile = Mock()
+        assert client.post('/rescan', json={}).json()['ok']
+        app.reconcile.assert_called_once_with()
