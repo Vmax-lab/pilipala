@@ -1425,7 +1425,7 @@ def test_intake_streaming_tags_require_adjacent_web_source():
     picked = SimpleNamespace(media_source='themoviedb', media_id='91', tmdb_id=None, title='Demo', year='2024',
                              type=SimpleNamespace(name='TV'))
     meta = SimpleNamespace(name='Demo', year=2024, type=None, begin_season=1, media_id=None, episode_list=[1],
-                           resource_team='TestGroup')
+                           resource_team=None)
     with patch.object(facts, 'TmdbApi', return_value=host), patch.object(facts, 'MediaChain') as chain, \
             patch.object(facts, 'MetaInfoPath', return_value=meta), patch.object(facts, '_complete', return_value=show):
         chain.return_value.recognize_media.return_value = picked

@@ -633,11 +633,10 @@ def _release_prefix(prefix, stem, entry):
         pair = rf"(?<![^\W_])(?:{platform}[. _-]+{web}|{web}[. _-]+{platform})(?![^\W_])"
         # Blanking a title or bracket must not manufacture two adjacent release tags.
         prefix = re.sub(pair, lambda m: _blank(m) if m[0] == stem[m.start():m.end()] else m[0], prefix)
-    team = entry.get("release_team")
-    if team:
-        # A release group following the codec at the end of a directory, also identified on the file.
-        prefix = re.sub(r"(?<![a-z0-9])(?:[hx]\.?26[45]|av1|hevc|avc)-" +
-                        re.escape(_normal(team)) + r"(?= */)", _blank, prefix)
+    # MP may not identify the group. Require the same terminal codec-group on file and folder.
+    tail = re.search(r"(?<![a-z0-9])(?:[hx]\.?26[45]|av1|hevc|avc)-[a-z0-9][a-z0-9_-]*$", stem)
+    if tail:
+        prefix = re.sub(r"(?<![a-z0-9])" + re.escape(tail[0]) + r"(?= */)", _blank, prefix)
     return re.sub(r"(?<![a-z0-9])(?:ddp?|truehd)(?:[. _-]?\d\.\d)?[. _-]atmos(?![a-z0-9])", _blank, prefix)
 
 
