@@ -54,6 +54,18 @@ class Handler(BaseHTTPRequestHandler):
                 return
             return self.reply(self.server.status, Location=self.server.target)
         path = urlsplit(self.path).path
+        if path == '/sso/login' and self.headers.get('Host') == 'offline.example':
+            return self.reply(503)
+        if path == '/sso/callback' and self.server.server_port == 8098:
+            return self.reply(303, Location='/web/')
+        if path in ('/web/', '/web/index.html'):
+            body = b'<html><head></head><body>fixture</body></html>'
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/html')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if path == INFO and self.server.cold:
             return self.reply(200, self.server.cold)
         if '/Subtitles/' in path:
@@ -91,7 +103,7 @@ def fetch(path=PLAY, method='GET', auth=KEY, body=None, port=9002, response_head
 class Gateway(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        for name, port in [('jf', 8097), ('ol', 5244)]:
+        for name, port in [('jf', 8097), ('ol', 5244), ('sso', 8098)]:
             srv = ThreadingHTTPServer(('127.0.0.1', port), Handler)
             Thread(target=srv.serve_forever, daemon=True).start()
             setattr(cls, name, srv)
@@ -117,6 +129,35 @@ class Gateway(unittest.TestCase):
         self.assertIsNone(location)
         for marker in [LIBRARY, SIGN, TOKEN, '127.0.0.1']:
             self.assertNotIn(marker.encode(), body)
+
+    def test_sso(self):
+        cookie = '__Host-media-sso=f.' + 'A'*43
+        for path in ('/', '/System/Info/Public', '/QuickConnect/Connect', '/web/main.js'):
+            status, _, body = fetch(path, Cookie=cookie)
+            self.assertEqual((status, CALLS[-1][0]), (200, 8097))
+            self.assertNotIn('Cookie', CALLS[-1][2])
+            self.assertNotIn(b'/sso.js', body)
+        self.assertIn(b'data-auto="auto"', fetch('/web/')[2])
+        self.assertIn(b'data-finish="1"', fetch('/web/index.html', Cookie=cookie)[2])
+        self.assertNotIn(cookie.encode(), fetch('/web/', Cookie=cookie)[2])
+        self.assertIn(b'NativeShell', fetch('/sso.js')[2])
+        for path, method in (('login','GET'),('pair','GET'),('callback','POST'),('finish','POST'),('ack','POST')):
+            response = fetch('/sso/'+path, method=method, Cookie=cookie, Origin='https://media.example',
+                             **{'X-Forwarded-For':'192.0.2.88', 'X-Media-SSO':'1', 'Host':'media.example'})
+            self.assertEqual(response[:2], (303, '/web/') if path == 'callback' else (200, None))
+            port, _, headers = CALLS[-1]
+            self.assertEqual(port, 8098)
+            self.assertEqual(headers['Cookie'], cookie)
+            self.assertNotIn('Authorization', headers)
+            self.assertEqual(headers['Origin'], 'https://media.example')
+        self.assertEqual(fetch('/sso/login', Host='offline.example',
+                               **{'X-Forwarded-For':'192.0.2.90'})[:2], (303, '/web/?password=1&reason=failed'))
+        for i in range(7):
+            self.assertEqual(fetch('/sso/login', **{'X-Forwarded-For':'192.0.2.89'})[0], 200 if i<6 else 429)
+        fetch(PLAY, Cookie=cookie)
+        for port, _, headers in CALLS:
+            if port == 8097:
+                self.assertNotIn('Cookie', headers)
 
     def test_forwarded_address_on_login_and_playback_checks(self):
         host = 'media.example.invalid'
