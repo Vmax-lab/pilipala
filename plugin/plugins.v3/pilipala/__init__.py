@@ -88,7 +88,7 @@ class Pilipala(_PluginBase):
     plugin_name = '本地直放库'
     plugin_desc = '预览电影、剧集和番剧，核对整理落点，在本地生成 STRM、字幕和图文，通知 Jellyfin 并预读新片。'
     plugin_icon = 'scraper.svg'
-    plugin_version = '1.2.1'
+    plugin_version = '1.2.2'
     plugin_author = 'pilipala'
     plugin_config_prefix = 'pilipala_'
     supports_storage_instances = True

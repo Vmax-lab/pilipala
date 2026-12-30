@@ -792,6 +792,111 @@ def test_facts_filter_before_seasons_and_handle_year_search():
         assert facts.gather(inputs)[inputs[0].path]['error']
 
 
+def _stock_release(series):
+    """Use the current source name at every render, including after the cloud rename."""
+    from app.modules.filemanager import transhandler
+    from app.sdk.media import MediaInfo, MetaInfoPath
+    from app.schemas.types import MediaSource, MediaType, ChainEventType
+    from app.plugins.pilipala import rules
+
+    with fixture() as (app, cloud), patch.object(intake, '_rules', return_value=rules):
+        root, kind = (app.shows, 'episode') if series else (app.movies, 'movie')
+        src = Path('/in/pack') / ('Demo.S01E01.mkv' if series else 'Demo.2024.mkv')
+        folder = 'Demo (2024)/' + ('Season 1/' if series else '')
+        dst = root / folder / ('Demo - ' + src.name)
+        middle = src.with_name(dst.name)
+        cloud.files = {str(src): item(str(src))}
+        calls = []
+
+        def gather(files):
+            mp = dict(kind=kind, media_id=91)
+            if series:
+                mp.update(season=1, episodes=[1])
+            return {f.path: dict(candidates=[dict(SHOW, kind=kind, genre_ids=[18])], mp=mp) for f in files}
+
+        def event(name, data):
+            message = SimpleNamespace(event_data=data)
+            if name == ChainEventType.TransferRename:
+                app.rename(message)
+            return message
+
+        def manual(body):
+            request = ManualTransferItem.model_validate(body)
+            file = request.fileitem
+            meta = MetaInfoPath(Path(file.path), force_video=True)
+            media = MediaInfo(title='Demo', type=MediaType.TV if series else MediaType.MOVIE,
+                              media_source=MediaSource.TMDB, media_id='91')
+            context = dict(__meta__=meta, __mediainfo__=media, title='Demo', original_name=file.name)
+            template = folder + '{{title}} - {{original_name}}'
+            target = transhandler.TransHandler.get_rename_path(template, context, root, file.path, file)
+            calls.append((file.path, request.preview, str(target)))
+            result = dict(source=file.path, source_storage='remote', source_item=body['fileitem'],
+                          target=str(target), media_id='91', type=media.type.value, title='Demo (2024)', success=True)
+            if series:
+                result.update(season=1, episode=1)
+            if not request.preview:
+                assert target == dst and file.path == str(middle)
+                assert file.name == dst.name and file.modify_time == 99
+                cloud.moves += 1
+                cloud.files.pop(file.path)
+                cloud.files[str(target)] = item(str(target), stamp=99)
+                result['state'] = 'completed'
+            return dict(success=True, data=dict(items=[result]))
+
+        with patch.object(transhandler.eventmanager, 'send_event', event), patch.object(facts, 'gather', gather), \
+             patch.object(intake, '_manual', manual):
+            intake.round(app)
+            intake.round(app)
+        assert calls == [(str(src), True, str(dst))] * 2 + [
+            (str(middle), True, str(dst)), (str(middle), False, str(dst))], (calls, intake.held(app))
+        assert list(cloud.files) == [str(dst)] and cloud.moves == 1 and not intake.held(app)
+        with closing(app.database()) as db:
+            assert tuple(db.execute("SELECT original_src,src,dest,status FROM intake").fetchone()) == (
+                str(src), str(middle), str(dst), 'done')
+            assert tuple(db.execute('SELECT path,src FROM work').fetchone()) == (str(dst), str(middle))
+            assert intake.publication(db, dst)['episode_ids'] == ([101] if series else [])
+
+
+def test_intake_movie_site_template_on_renamed_source():
+    _stock_release(False)
+
+
+def test_intake_series_site_template_on_renamed_source():
+    _stock_release(True)
+
+
+def test_intake_reuse_requires_the_same_version_root_and_identity():
+    from app.sdk.media import MediaInfo, MetaInfoPath
+    from app.schemas.types import MediaSource, MediaType
+
+    with fixture() as (app, cloud), closing(app.database()) as db:
+        src = '/in/Demo - Demo.S01E01.mkv'
+        source = item(src)
+        relative = 'Demo (2024)/Season 1/' + source.name
+        plan = dict(root='series', action='episode', media_id=91, season=1, episodes=[1], dest=relative)
+        db.execute("""INSERT INTO intake(id,storage,src,stamp,status,plan)
+                      VALUES('test','remote',?,?,'preview',?)""", (src, intake._stamp(source), json.dumps(plan)))
+
+        def probe(root=app.shows, mid='91', kind=MediaType.TV, path=src, file=source):
+            media = MediaInfo(title='Demo', type=kind, media_source=MediaSource.TMDB, media_id=mid)
+            meta = MetaInfoPath(Path(path), force_video=True)
+            data = SimpleNamespace(source_item=file, source_path=file.path, path=root, updated=False,
+                                   rename_dict=dict(__meta__=meta, __mediainfo__=media))
+            intake.rename(app, data)
+            return data.updated_str if data.updated else None
+
+        assert probe() is None
+        db.execute("UPDATE intake SET original_src='/in/Demo.S01E01.mkv'")
+        assert probe() == relative
+        assert probe(root=app.anime) is None and probe(root=app.movies) is None
+        assert probe(mid='92') is None and probe(kind=MediaType.MOVIE) is None
+        assert probe(path=src.replace('E01', 'E02')) is None
+        assert probe(path=src.replace('S01', 'S02')) is None
+        assert probe(file=item(src, stamp=54)) is None
+        db.execute("UPDATE intake SET status='hold'")
+        assert probe() is None
+
+
 def test_intake_site_template_adopted_only_after_validated_double_preview():
     from app.plugins.pilipala import rules
     for fail in (None, 'title', 'media_id', 'root', 'level', 'extension', 'file_number', 'season',

@@ -213,23 +213,34 @@ def scannable(db, path, baseline):
 
 
 def rename(app, data):
-    """Only the active, verified anime request can supply labels unavailable to the stock template."""
+    """Keep the verified destination when a new source name would reapply the site template."""
     source = data.source_item
     if (not app.enabled or not source or source.storage != app.storage or source.path != data.source_path
-            or data.path != app.anime or data.updated):
+            or data.path not in app.roots or data.updated):
         return
     with closing(app.database()) as db:
-        row = db.execute("""SELECT plan FROM intake WHERE storage=? AND src=? AND stamp=?
+        row = db.execute("""SELECT plan,original_src FROM intake WHERE storage=? AND src=? AND stamp=?
                             AND status IN ('preview','moving')""",
                          (app.storage, source.path, _stamp(source))).fetchone()
     if not row:
         return
-    plan = json.loads(row[0])
+    plan = json.loads(row['plan'])
+    root = plan['root']
+    if data.path != _roots(app).get(root):
+        return
+    if root != 'anime' and (not row['original_src'] or source.name != Path(plan['dest']).name):
+        return
     meta, media = (data.rename_dict.get(key) for key in ('__meta__', '__mediainfo__'))
-    if (plan['root'] == 'anime' and plan['action'] == 'episode' and meta and media
-            and facts.tmdb_id(media) == plan['media_id'] and media.type.value == '电视剧'
-            and meta.begin_season == plan['season'] and list(meta.episode_list) == plan['episodes']):
-        data.updated, data.updated_str, data.source = True, plan['dest'], 'Pilipala'
+    if not meta or not media or facts.tmdb_id(media) != plan['media_id']:
+        return
+    if root == 'movie':
+        if (plan['action'] != 'movie' or media.type.value != '电影'
+                or meta.begin_season is not None or meta.episode_list):
+            return
+    elif (plan['action'] != 'episode' or media.type.value != '电视剧'
+          or meta.begin_season != plan['season'] or list(meta.episode_list or []) != plan['episodes']):
+        return
+    data.updated, data.updated_str, data.source = True, plan['dest'], 'Pilipala'
 
 
 def _describe(verdict, entry):
