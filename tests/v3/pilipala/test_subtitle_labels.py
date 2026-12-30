@@ -115,9 +115,199 @@ def test_subtitle_upgrade_repairs_an_existing_unmatched_track():
         t.restart()
         t.app.reconcile()
         assert track.read_bytes() == TEXT
-        assert local.stat().st_mtime_ns == original and sub in t.remote.files
+        assert local.stat().st_mtime_ns == original and sub not in t.remote.files
+        assert Path(video).with_suffix('.sc.srt') in t.remote.files
+        assert [op for op, _ in t.remote.calls].count('move') == 1
+        t.remote.calls.clear()
         with patch.object(files, 'fetch_small') as fetch:
             t.app.reconcile()
             fetch.assert_not_called()
         assert [u['UpdateType'] for u in t.updates] == ['Created', 'Modified']
         assert all(op == 'list' for op, _ in t.remote.calls)
+
+
+def test_subtitle_relocates_only_verified_local_tracks():
+    with trial() as t:
+        video = Path('/media/Shows/Marsh/Season 01/Marsh S01E02.mkv')
+        source = Path('/incoming/pack/Marsh.S01E02.1080p.mkv')
+        chinese = ('Dialogue: 0,0,0,0,0,0,0,0,0,字幕測試\n' * 5).encode()
+        sidecars = {source.with_suffix('.sc.srt'): TEXT,
+                    Path(str(source) + '.ass'): DUAL,
+                    Path(str(source) + '.tc.forced.ssa'): chinese}
+        untouched = [source.with_suffix(ext) for ext in ('.txt', '.ttf', '.torrent', '.sup', '.new.srt')]
+        for path in untouched:
+            t.sidecar(path, b'keep')
+        for path, data in sidecars.items():
+            t.sidecar(path, data)
+        t.send(str(video), str(source))
+        t.advance()
+        assert not t.local(video).exists() and all(p in t.remote.files for p in sidecars)
+        t.remote.files[video] = 42
+        t.advance(301)
+        local = t.local(video)
+        assert local.is_file()
+        assert local.with_suffix('.简中.zh.srt').read_bytes() == TEXT
+        assert local.with_suffix('.bilingual.zh.default.ass').read_bytes() == DUAL
+        assert local.with_suffix('.繁中.zh.forced.ssa').read_bytes() == chinese
+        assert all(path in t.remote.files for path in untouched)
+        assert not any(path in t.remote.files for path in sidecars)
+        relocated = {video.with_suffix(ext) for ext in ('.sc.srt', '.ass', '.tc.forced.ssa')}
+        assert set(t.remote.files) == set(untouched) | relocated | {video}
+        assert len([op for op, _ in t.remote.calls if op == 'move']) == 3
+        t.restart()
+        t.remote.calls.clear()
+        with patch.object(files, 'fetch_small') as fetch:
+            t.app.reconcile()
+            t.app.reconcile()
+            fetch.assert_not_called()
+        assert all(op == 'list' for op, _ in t.remote.calls)
+        assert len([f for f in local.parent.iterdir() if f.suffix in files.SUB]) == 3
+
+
+def test_subtitle_move_failure_or_name_conflict_preserves_source():
+    for failure in ('rename', 'move', 'middle', 'destination', 'lost'):
+        with trial() as t:
+            video = Path('/media/Movies/Town/Town HD.mkv')
+            source = Path('/incoming/pack/Town.1080p.mkv')
+            sub = source.with_suffix('.tc.ass')
+            dst = video.with_suffix('.tc.ass')
+            t.send(str(video), str(source))
+            t.sidecar(sub, DUAL)
+            t.remote.files[video] = 42
+            if failure in ('rename', 'move'):
+                t.remote.reject[failure] = 403
+            elif failure == 'lost':
+                transport = t.remote.post_res
+                def respond(url, json):
+                    response = transport(url, json)
+                    if url.endswith('/move'):
+                        raise ConnectionError
+                    return response
+                t.remote.post_res = respond
+            else:
+                t.remote.files[sub.with_name(dst.name) if failure == 'middle' else dst] = files.LIMIT + 1
+            before = dict(t.remote.files)
+            t.advance()
+            assert t.local(video).is_file() and t.local(video).with_suffix('.繁日.bilingual.zh.default.ass').is_file()
+            assert t.row()['signature'] and t.row()['due'] is None
+            assert not t.row('SELECT retry FROM control')[0]
+            assert not any(op == 'remove' for op, _ in t.remote.calls)
+            if failure == 'lost':
+                assert sub not in t.remote.files and dst in t.remote.files
+                t.app.reconcile()
+                assert [op for op, _ in t.remote.calls].count('move') == 1
+            else:
+                assert t.remote.files == before, failure
+                if failure in ('middle', 'destination'):
+                    assert all(op == 'list' for op, _ in t.remote.calls)
+
+
+def test_subtitle_does_not_move_when_copy_fails_or_matching_video_still_incoming():
+    for pending in (True, False):
+        with trial() as t:
+            video = Path('/media/Movies/Town/Town.mkv')
+            source = Path('/incoming/pack/Town.1080p.mkv')
+            sub = source.with_suffix('.sc.srt')
+            t.send(str(video), str(source))
+            t.sidecar(sub, TEXT)
+            t.remote.files[video] = 42
+            if pending:
+                t.remote.files[source] = 101
+            before = dict(t.remote.files)
+            real_create = files.create
+            def fail_track(path, content):
+                if path.suffix in files.SUB:
+                    raise OSError
+                return real_create(path, content)
+            with patch.object(files, 'create', side_effect=fail_track) as create:
+                t.advance()
+                writes = [call for call in create.call_args_list if call.args[0].suffix in files.SUB]
+                assert bool(writes) != pending
+            assert t.remote.files == before
+            assert all(op == 'list' for op, _ in t.remote.calls)
+
+
+def test_subtitle_rechecks_after_rename_and_recovers_destination_conflict():
+    for issue in ('lost_rename', 'new_target', 'video_changed', 'source_changed'):
+        with trial() as t:
+            video = Path('/media/Movies/Town/Town HD.mkv')
+            source = Path('/incoming/pack/Town.1080p.mkv')
+            sub = source.with_suffix('.sc.srt')
+            dst = video.with_suffix('.sc.srt')
+            t.send(str(video), str(source))
+            t.sidecar(sub, TEXT)
+            t.remote.files[video] = 42
+            transport = t.remote.post_res
+
+            def intervene(url, json):
+                result = transport(url, json)
+                if url.endswith('/rename') and json['path'] == str(sub):
+                    if issue == 'lost_rename':
+                        raise ConnectionError
+                    if issue == 'new_target':
+                        t.remote.files[dst] = 109
+                    elif issue == 'video_changed':
+                        t.remote.files[video] = 119
+                    else:
+                        t.remote.files[sub.with_name(dst.name)] = 129
+                return result
+
+            t.remote.post_res = intervene
+            t.advance()
+            assert t.local(video).with_suffix('.简中.zh.srt').read_bytes() == TEXT
+            assert t.row()['signature'] and not t.row('SELECT retry FROM control')[0]
+            assert not any(op in ('remove', 'move') for op, _ in t.remote.calls), issue
+            if issue == 'source_changed':
+                assert t.remote.files[sub.with_name(dst.name)] == 129 and sub not in t.remote.files
+            else:
+                assert t.remote.files.get(sub) == len(TEXT), issue
+            assert t.remote.files.get(dst) == (109 if issue == 'new_target' else None)
+
+
+def test_subtitle_ambiguous_target_markers_and_late_second_copy_do_not_move():
+    with trial() as t:
+        video = Path('/media/Movies/Town/Town.mkv')
+        source = Path('/incoming/pack/Town.1080p.mkv')
+        t.send(str(video), str(source))
+        t.remote.files[video] = 42
+        for sub in (source.with_suffix('.sc.srt'), Path(str(source) + '.sc.srt')):
+            t.sidecar(sub, TEXT)
+        before = dict(t.remote.files)
+        t.advance()
+        t.app.reconcile()
+        assert t.remote.files == before and all(op == 'list' for op, _ in t.remote.calls)
+        assert len(list(t.local(video).parent.glob('*.srt'))) == 1
+
+
+def test_subtitle_directory_complete_only_after_last_media():
+    with trial() as t:
+        video = Path('/media/Movies/Town/Town.mkv')
+        source = Path('/incoming/pack/Town.1080p.mkv')
+        sub = source.with_suffix('.sc.srt')
+        t.send(str(video), str(source))
+        t.remote.files[video] = 42
+        t.sidecar(sub, TEXT)
+        for ext in ('.torrent', '.ttf', '.txt'):
+            t.sidecar(source.with_suffix(ext), b'keep')
+        poster = source.with_suffix('.jpg')
+        t.sidecar(poster, b'art')
+        pending = source.with_name('Other.mkv')
+        t.remote.files[pending] = 12
+        with patch.object(plugin.logger, 'info') as info:
+            def complete():
+                return sum('视频和字幕已收完' in str(c) for c in info.call_args_list)
+            t.advance()
+            assert complete() == 0
+            t.remote.files.pop(pending)
+            track = source.with_suffix('.tc.srt')
+            t.sidecar(track, TEXT + b'\n')
+            leftover = source.with_name('Other.sup')
+            t.sidecar(leftover, b'keep')
+            t.app.reconcile()
+            assert complete() == 0
+            t.remote.files.pop(leftover)
+            t.sidecar(source.with_suffix('.tc.sdh.srt'), TEXT + b'\n\n')
+            t.app.reconcile()
+            assert complete() == 1
+            assert all(t.remote.files[source.with_suffix(ext)] == 4 for ext in ('.torrent', '.ttf', '.txt'))
+            assert t.remote.files[poster] == 3

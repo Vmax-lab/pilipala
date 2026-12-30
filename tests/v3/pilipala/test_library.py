@@ -239,7 +239,7 @@ def test_movie_one_preview_duplicate_event_and_empty_cleanup_refused():
         t.app.reconcile()
         assert len(t.images) == len(t.updates) == len(t.reads) == 1
         assert t.row()['warm'] == 0
-        assert [op for op, _ in t.remote.calls if op != 'list'] == ['remove']
+        assert [op for op, _ in t.remote.calls if op != 'list'] == ['rename', 'move', 'remove']
 
 
 def test_show_late_subtitles_and_unchanged_full_sweep():
@@ -265,7 +265,8 @@ def test_show_late_subtitles_and_unchanged_full_sweep():
         t.app.reconcile()
         assert [u['UpdateType'] for u in t.updates] == ['Created', 'Modified']
         assert len(t.reads) == 1
-        assert not any(op != 'list' for op, _ in t.remote.calls)
+        assert [op for op, _ in t.remote.calls if op != 'list'] == ['rename', 'move'] * 3
+        assert Path('/incoming/later/Original.S01E03.zh.srt') in t.remote.files
 
 
 def test_delay_and_fabricated_target_only_actual_name_may_publish():

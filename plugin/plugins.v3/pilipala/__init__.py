@@ -55,19 +55,20 @@ RELEASE = re.compile(
 
 
 def release_stems(history):
-    return {p.stem for src, dst, _ in history for p in (src, dst)}
+    # Some releases include the original video extension before the subtitle suffix.
+    return {s for src, dst, _ in history for p in (src, dst) for s in (p.stem, p.name)}
 
 
 def target(sub, history, stem=None):
     """Do not use a weaker match to break a tie between releases."""
     if stem is None:
         stem = base(sub, release_stems(history))
-    hits = {dst for src, dst, _ in history if src.parent == sub.parent and stem == src.stem}
+    hits = {dst for src, dst, _ in history if src.parent == sub.parent and stem in (src.stem, src.name)}
     if not hits:
-        hits = {dst for src, dst, _ in history if stem in (src.stem, dst.stem)}
+        hits = {dst for src, dst, _ in history if stem in (src.stem, src.name, dst.stem, dst.name)}
     # A version-qualified track needs its original release. Never infer
     # a revision from an episode number or an unrelated edition.
-    if not hits and not RELEASE.search(stem):
+    if not hits and Path(stem).suffix.lower() not in settings.RMT_MEDIAEXT and not RELEASE.search(stem):
         name, season, number = episode(stem)
         if name and season is not None and number is not None:
             hits = {dst for src, dst, _ in history if (name, season, number) in (episode(src.stem), episode(dst.stem))}
@@ -88,7 +89,7 @@ class Pilipala(_PluginBase):
     plugin_name = '本地直放库'
     plugin_desc = '预览电影、剧集和番剧，核对整理落点，在本地生成 STRM、字幕和图文，通知 Jellyfin 并预读新片。'
     plugin_icon = 'scraper.svg'
-    plugin_version = '1.2.2'
+    plugin_version = '1.2.3'
     plugin_author = 'pilipala'
     plugin_config_prefix = 'pilipala_'
     supports_storage_instances = True
@@ -214,13 +215,21 @@ class Pilipala(_PluginBase):
     def assignments(self, db, jobs, full):
         sources = {Path(row['src']).parent for row in jobs if row['src']}
         incoming = self.walk(self.inbox) if full else (p for d in sources for p in self.entries(d).items())
-        subs = [(p, f) for p, f in incoming if f.type == 'file' and p.suffix.lower() in SUB]
+        subs, pending = [], []
+        for path, item in incoming:
+            if item.type != 'file':
+                continue
+            if path.suffix.lower() in SUB:
+                subs.append((path, item))
+            elif path.suffix.lower() in settings.RMT_MEDIAEXT:
+                pending.append((path, path, None))
         result = defaultdict(list)
         if subs:
             history = [(Path(r[0]), Path(r[1]), None) for r in db.execute("""
                 SELECT coalesce(i.original_src,w.src,w.path),w.path FROM work w
                 LEFT JOIN intake i ON i.dest=w.path AND i.status='done'""")]
-            # Unapproved remote editions still make a subtitle match ambiguous.
+            # An unprocessed video can still own the track, even on a partial sweep.
+            history.extend(pending)
             if full:
                 history.extend((path, path, None) for entries in self.cache.values()
                                for path, item in entries.items() if item.type == 'file' and self.video(path))
@@ -263,14 +272,17 @@ class Pilipala(_PluginBase):
         return (self.prefix + quote(str(path.relative_to(self.movies.parent)))).encode()
 
     def folder_tracks(self, folder):
-        versions = Counter(p.stem for p, f in folder.items() if f.type == 'file' and self.video(p))
+        videos = {p.name: p.stem for p, f in folder.items() if f.type == 'file' and self.video(p)}
+        versions = Counter(videos.values())
+        stems = videos.keys() | versions.keys()
         tracks = defaultdict(list)
         for p, f in folder.items():
             if f.type != 'file' or p.suffix.lower() not in SUB:
                 continue
-            stem = base(p, versions)
-            if versions[stem] == 1:
-                tracks[stem].append((p, f, stem))
+            stem = base(p, stems)
+            release = videos.get(stem, stem)
+            if versions[release] == 1 and not (stem in videos and stem in versions):
+                tracks[release].append((p, f, stem))
             else:
                 logger.warning(f'字幕未匹配到唯一版本，保留原件 {p.name}')
         return versions, tracks
@@ -328,6 +340,86 @@ class Pilipala(_PluginBase):
             self.jelly('/Library/Media/Updated', {'Updates': [{'Path': str(local), 'UpdateType': 'Modified'}]})
         db.execute('UPDATE work SET signature=?,due=CASE WHEN rev=? THEN NULL ELSE due END,misses=0 WHERE path=?',
                    (stamp, row['rev'], row['path']))
+        self.return_tracks(db, path, video, tracks, hashes)
+
+    def return_tracks(self, db, video, item, tracks, hashes):
+        # Only tracks actually present in this local video, including those copied on a previous run.
+        pending = [(p, f, video.with_name(video.stem + p.name[len(stem):]))
+                   for p, f, stem in tracks if p.is_relative_to(self.inbox)]
+        counts = Counter(intake._key(dst) for _, _, dst in pending)
+        for src, sub, dst in pending:
+            if not self.enabled:
+                return
+            try:
+                key = str(src), sub.size, sub.modify_time
+                saved = db.execute('SELECT sha FROM tracks WHERE path=? AND size=? AND mtime=?', key).fetchone()
+                if not saved or saved[0] not in hashes:
+                    continue
+                if not valid(dst) or counts[intake._key(dst)] != 1:
+                    raise ValueError
+                landed = self.move_track(video, item, src, sub, dst)
+                db.execute('UPDATE OR REPLACE tracks SET path=?,mtime=? WHERE path=? AND size=? AND mtime=?',
+                           (str(dst), landed.modify_time, *key))
+            except Exception as error:
+                logger.warning(f'字幕归位未核实，保留视频，请核对 {src.name} ({type(error).__name__})')
+
+    def move_track(self, video, item, src, sub, dst):
+        """OpenList move ignores implicit rename failures. Only submit a verified same-name move."""
+        def source():
+            return intake._listing(self.cloud, self.storage, src.parent, incoming=True)
+
+        def occupied(rows, path):
+            return any(intake._key(p) == intake._key(path) for p in rows)
+
+        def matches(file):
+            return (file and file.type == 'file' and file.size == sub.size and file.modify_time
+                    and (not sub.fileid or file.fileid == sub.fileid))
+
+        def destination():
+            rows = intake._listing(self.cloud, self.storage, dst.parent)
+            releases = [p for p, f in rows.items() if f.type == 'file' and self.video(p)]
+            stem = base(dst, {r.stem for r in releases})
+            if ([p for p in releases if p.stem == stem] != [video]
+                    or intake._stamp(rows[video]) != intake._stamp(item)):
+                raise ValueError
+            return rows
+
+        middle = src.with_name(dst.name)
+        incoming = source()
+        if (not self.enabled or not matches(incoming.get(src)) or intake._stamp(incoming[src]) != intake._stamp(sub)
+                or (middle != src and occupied(incoming, middle)) or occupied(destination(), dst)):
+            raise FileExistsError
+        current, submitted = sub, False
+        try:
+            if middle != src:
+                if not self.cloud.rename(sub, middle.name):
+                    raise OSError
+                incoming = source()
+                if src in incoming or not matches(incoming.get(middle)):
+                    raise ValueError
+                current = incoming[middle]
+                if occupied(destination(), dst):
+                    raise FileExistsError
+            if self.enabled:
+                submitted = True
+                self.cloud.move(current, dst.parent, dst.name)
+        except Exception:
+            # A lost response may hide a successful operation. Settle from both listings below.
+            pass
+        incoming = source()
+        if not submitted or src in incoming or middle in incoming:
+            # Restore only the same verified revision. Never replace a new arrival.
+            if (middle != src and middle in incoming and not occupied(incoming, src)
+                    and intake._stamp(incoming[middle]) == intake._stamp(current)):
+                self.cloud.rename(incoming[middle], src.name)
+            raise OSError
+        landed = destination().get(dst)
+        if not matches(landed):
+            raise OSError
+        media = set(settings.RMT_MEDIAEXT) | SUB | {'.sup', '.sub', '.idx', '.mks', '.part', '.tmp', '.crdownload'}
+        if not any(f.type == 'dir' or not p.suffix or p.suffix.lower() in media for p, f in incoming.items()):
+            logger.info(f'来件目录 {src.parent.name} 的视频和字幕已收完，保留目录及其他附件')
+        return landed
 
     def warm(self, db, full):
         # Indexing is asynchronous. Never repeat an uncertain read in the same pass.
