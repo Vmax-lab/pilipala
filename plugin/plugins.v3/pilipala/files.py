@@ -17,7 +17,7 @@ from app.schemas.file import FileItem
 from app.sdk.logging import logger
 
 SUB = {'.srt', '.ass', '.ssa', '.vtt'}
-LIMIT = 8 * 1024 * 1024
+LIMIT = 16 * 1024 * 1024
 TRACKS = 'CREATE TABLE IF NOT EXISTS tracks(path TEXT PRIMARY KEY, size INTEGER, mtime REAL, sha TEXT)'
 CHINESE = r'(?:ch[st]|[st]c(?:jp)?|jp[st]c|gb|big5)'
 LABEL = re.compile(
