@@ -223,6 +223,31 @@ def test_intake_intermediate_or_accepted_cannot_resubmit_or_publish():
                 assert not db.execute('SELECT * FROM work').fetchone()
 
 
+def test_missing_source_pack_during_settlement_keeps_receipt_and_intake_alive():
+    with fixture() as (app, cloud):
+        cloud.fail = 'accepted'
+        intake.round(app)
+        intake.round(app)
+        assert cloud.moves == 1 and MID in cloud.files
+        del cloud.files[MID]
+        other = '/in/other/new.mkv'
+        cloud.files[other] = item(other)
+        original = cloud.list
+
+        def listing(folder, **options):
+            if folder.path == '/in/pack':
+                raise plugin.files.CloudError(500)
+            return original(folder, **options)
+
+        with patch.object(cloud, 'list', listing):
+            intake.round(app)
+        with closing(app.database()) as db:
+            assert not db.execute('SELECT retry FROM control').fetchone()[0]
+            assert db.execute('SELECT status FROM intake WHERE src=?', (MID,)).fetchone()[0] == 'uncertain'
+            assert db.execute('SELECT status FROM intake WHERE src=?', (other,)).fetchone()[0] == 'waiting'
+            assert cloud.moves == 1 and not db.execute('SELECT 1 FROM work').fetchone()
+
+
 def test_intake_correction_single_use_and_disabled():
     with fixture() as (app, cloud):
         cloud.fail = 'hold'

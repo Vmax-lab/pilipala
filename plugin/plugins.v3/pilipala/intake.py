@@ -93,12 +93,25 @@ def _listing(cloud, storage, folder, *, incoming=False):
     return found
 
 
-def _walk(app, cloud, folder):
-    for path, item in _listing(cloud, app.storage, folder, incoming=True).items():
+def _incoming(app, cloud, folder):
+    # A saved source path may outlive a package. Recheck it before reading that directory.
+    parent = app.inbox
+    for part in folder.relative_to(parent).parts:
+        child = parent / part
+        item = _listing(cloud, app.storage, parent).get(child)
+        if not item or item.type != 'dir':
+            return {}
+        parent = child
+    return _listing(cloud, app.storage, folder, incoming=True)
+
+
+def _walk(app, cloud, folder, *, observed=False):
+    rows = _listing(cloud, app.storage, folder, incoming=True) if observed else _incoming(app, cloud, folder)
+    for path, item in rows.items():
         if not app.enabled:
             raise InterruptedError
         if item.type == 'dir':
-            yield from _walk(app, cloud, path)
+            yield from _walk(app, cloud, path, observed=True)
         else:
             yield path, item
 
@@ -296,7 +309,7 @@ def _parents(app, cloud, root, dst, create_extra=False):
 
 
 def _validate(app, cloud, src, stamp, root, dst, *, former=None):
-    rows = _listing(cloud, app.storage, src.parent, incoming=True)
+    rows = _incoming(app, cloud, src.parent)
     _require(former not in rows, '原名文件重新出现，请核对来源。')
     _require(src in rows and _stamp(rows[src]) == stamp and rows[src].type == 'file', '来件已经变化，请重新核对。')
     middle = src.with_name(dst.name)
@@ -325,7 +338,7 @@ def _parent_item(app, db, dst, plan):
 def _settle(app, db, cloud, key):
     row = db.execute('SELECT * FROM intake WHERE id=?', (key,)).fetchone()
     src, dst, plan = Path(row['src']), Path(row['dest']), json.loads(row['plan'])
-    source = _listing(cloud, app.storage, src.parent, incoming=True)
+    source = _incoming(app, cloud, src.parent)
     target = _parents(app, cloud, _roots(app)[plan['root']], dst)
     size, _, fid = json.loads(row['stamp'])
     item = target.get(dst)
@@ -387,7 +400,7 @@ def _rename_source(app, db, cloud, row, source, package, dst):
     src = Path(row['src'])
     middle = src.with_name(dst.name)
     _require(app.enabled and cloud.rename(source, dst.name) is True, '改名未成功，未提交移动。')
-    rows = _listing(cloud, app.storage, src.parent, incoming=True)
+    rows = _incoming(app, cloud, src.parent)
     _require(src not in rows and middle in rows and rows[middle].type == 'file'
              and sum(_key(p) == _key(middle) for p in rows) == 1, '改名后未确认唯一来源。')
     renamed = rows[middle]

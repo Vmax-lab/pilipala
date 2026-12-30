@@ -89,7 +89,7 @@ class Pilipala(_PluginBase):
     plugin_name = '本地直放库'
     plugin_desc = '预览电影、剧集和番剧，核对整理落点，在本地生成 STRM、字幕和图文，通知 Jellyfin 并预读新片。'
     plugin_icon = 'scraper.svg'
-    plugin_version = '1.2.4'
+    plugin_version = '1.2.5'
     plugin_author = 'pilipala'
     plugin_config_prefix = 'pilipala_'
     supports_storage_instances = True
@@ -180,14 +180,16 @@ class Pilipala(_PluginBase):
         alert.failed(self, event)
 
     def entries(self, folder):
+        # Use only this round's strict, refreshed listings. A failed read is never an empty folder.
         if folder not in self.cache:
-            directory = FileItem(storage=self.storage, path=str(folder), type='dir')
+            if any(root in folder.parents for root in (*self.roots, self.inbox)):
+                child = self.entries(folder.parent).get(folder)
+                if not child or child.type != 'dir':
+                    return {}
             try:
-                rows = self.cloud.list(directory, refresh=True, strict=True)
+                self.cache[folder] = intake._listing(self.cloud, self.storage, folder)
             except Exception as error:
                 raise ConnectionError from error
-            self.cache[folder] = {Path(f.path): f for f in rows if f.path and valid(Path(f.path))
-                                  and Path(f.path).parent == folder and Path(f.path).name == f.name}
         return self.cache[folder]
 
     def walk(self, folder):
@@ -338,10 +340,6 @@ class Pilipala(_PluginBase):
     def publish(self, db, row, tracks, folders=None):
         path = Path(row['path'])
         local = self.local(path)
-        # OpenList caches each parent separately, including a newly created season.
-        for parent in reversed(path.parents):
-            if any(parent.is_relative_to(root) for root in self.roots):
-                self.entries(parent)
         folder = self.entries(path.parent)
         video = folder.get(path)
         if (not video or video.type != 'file' or (video.size or 0) <= 0

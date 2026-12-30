@@ -38,6 +38,7 @@ class Remote:
         self.files = {}
         self.calls = []
         self.reject = {}
+        self.list_errors = {}
 
     def post_res(self, url, json):
         op = url.split('/')[-1]
@@ -60,6 +61,11 @@ class Remote:
         elif op == 'list':
             assert json['refresh']
             folder = Path(json['path'])
+            if folder in self.list_errors:
+                error = self.list_errors[folder]
+                if isinstance(error, Exception):
+                    raise error
+                return result(error)
             rows = {}
             for f, size in self.files.items():
                 if not f.is_relative_to(folder) or folder == f:
@@ -253,7 +259,7 @@ def test_show_late_subtitles_and_unchanged_full_sweep():
         assert (video.parent.parent / 'poster.jpg').is_file()
         assert not list(video.parent.glob('*.ass'))
         assert [r['path'] for op, r in t.remote.calls if op == 'list'] == [
-            '/incoming/pack', '/media/Shows', '/media/Shows/Test Series (2026)', str(Path(SHOW).parent)]
+            '/incoming', '/media/Shows', '/media/Shows/Test Series (2026)', str(Path(SHOW).parent)]
         t.sidecar('/incoming/later/Original.S01E02.eng.ass', DUAL)
         t.sidecar('/incoming/later/Original.S01E02.forced.ass', DUAL + b'\n')
         t.sidecar('/incoming/later/Original.S01E02.zh.srt', TEXT)
@@ -1125,6 +1131,81 @@ def test_local_warm_budget_leaves_unstarted_jobs_ready_for_next_round():
                 break
             t.now += 60
         assert len(set(t.reads)) == len(t.reads) == 10
+
+
+def test_missing_show_does_not_block_publication_warming_or_daily_recovery():
+    with trial() as t:
+        gone = Path(SHOW).parents[1]
+        t.remote.list_errors[gone] = 500
+        t.send(SHOW, '/incoming/episode.mkv')
+        t.send()
+        t.remote.files[Path(MOVIE)] = 42
+        t.advance()
+        assert t.local().is_file() and not t.local(SHOW).exists()
+        assert not t.row('SELECT retry FROM control')[0]
+        assert tuple(t.row("SELECT misses,due FROM work WHERE misses>0")) == (1, t.now+300)
+        t.restart()
+        t.advance(299)
+        assert len(t.reads) == 1 and not t.row("SELECT 1 FROM backoff WHERE step='cloud'")
+        t.advance(1)
+        assert tuple(t.row("SELECT misses,due FROM work WHERE misses>0")) == (2, t.now+1800)
+        t.advance(1800)
+        assert tuple(t.row("SELECT misses,due FROM work WHERE misses>0")) == (3, None)
+        assert not any(Path(r['path']).is_relative_to(gone) for op, r in t.remote.calls if op == 'list')
+        assert t.messages.put.call_count == 1
+        t.remote.list_errors.clear()
+        t.remote.files[Path(SHOW)] = 42
+        t.app.reconcile()
+        assert t.local(SHOW).is_file() and not t.row('SELECT 1 FROM work WHERE misses>0')
+
+
+def test_missing_season_and_old_inbox_skip_only_absent_directories():
+    with trial() as t:
+        old = Path('/incoming/pack/retired')
+        gone = Path(SHOW).parent
+        live = SHOW.replace('Season 01', 'Season 02').replace('S01E02', 'S02E02')
+        t.remote.list_errors = {gone: 500, old: 500}
+        t.remote.files[old.parent / 'keep.txt'] = 1
+        t.remote.files[Path(live)] = 42
+        t.send(SHOW, '/incoming/first.mkv')
+        t.send(live, str(old / 'second.mkv'))
+        t.advance()
+        assert not t.row('SELECT retry FROM control')[0] and t.local(live).exists()
+        assert not t.local(SHOW).exists()
+        listed = [Path(r['path']) for op, r in t.remote.calls if op == 'list']
+        assert listed.count(gone.parent) == listed.count(old.parent) == 1
+        assert old not in listed and gone not in listed
+        t.now += 300
+        t.app.reconcile()
+        assert tuple(t.row('SELECT scan,retry FROM control')) == (0, 0)
+        assert t.row('SELECT misses FROM work WHERE misses>0')[0] == 2
+
+
+def test_listed_folder_error_is_not_absence_even_for_500():
+    for error, wait in [(500, 120), (TimeoutError(), 120), (ConnectionError(), 120),
+                        (401, 120), (403, 1800), (429, 1800)]:
+        with trial() as t:
+            t.remote.files = {Path(SHOW): 42, Path(MOVIE): 42}
+            t.remote.list_errors[Path(SHOW).parent] = error
+            t.send(SHOW, '/incoming/episode.mkv')
+            t.send()
+            t.advance()
+            assert t.row('SELECT retry FROM control')[0] == t.now+wait
+            assert not t.row('SELECT 1 FROM work WHERE misses>0') and not t.updates
+            t.remote.list_errors.clear()
+            t.advance(wait)
+            assert t.local().is_file() and t.local(SHOW).is_file()
+
+
+def test_missing_source_pack_does_not_block_publish_or_fake_subtitles():
+    with trial() as t:
+        t.remote.list_errors = {Path('/incoming/removed'): 500, Path('/incoming/removed/nested'): 500}
+        t.remote.files[Path(MOVIE)] = 42
+        t.send(MOVIE, '/incoming/removed/nested/take.mkv')
+        t.advance()
+        assert t.local().exists() and not t.row('SELECT retry FROM control')[0]
+        assert [req['path'] for op, req in t.remote.calls if op == 'list'] == [
+            '/incoming', '/media/Movies', str(Path(MOVIE).parent)]
 
 
 def test_cloud_listing_backoff_increases_survives_restart_and_resets():
