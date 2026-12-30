@@ -1,6 +1,11 @@
 // Let Jellyfin own its credentials and navigation. Only remember tab-local redirect guards.
 (async () => {
     if (window !== window.top || 'NativeShell' in window) return;
+    // Jellyfin adds target="_blank" each time it renders the login disclaimer.
+    document.addEventListener('click', event => {
+        const link = event.target.closest?.('.loginDisclaimer a[href="/sso/login"]');
+        if (link) link.target = '_self';
+    }, true);
     const { auto, finish } = document.currentScript.dataset;
     const query = new URLSearchParams(location.search);
     const login = () => /^#\/login(?:[?/]|$)/.test(location.hash);

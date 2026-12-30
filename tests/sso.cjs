@@ -20,7 +20,9 @@ async function run({ native, frame, user, mode = 'auto', search = '', finish = '
     const window = { ApiClient: api, addEventListener() {} };
     window.top = frame ? {} : window;
     if (native) window.NativeShell = { AppHost: {} };
+    const listeners = {};
     const document = {
+        addEventListener(type, handler) { listeners[type] = handler; },
         currentScript: { dataset: { auto: mode, finish } },
         querySelector: () => ({ prepend: () => calls.push('notice') }),
         createElement: () => ({ setAttribute() {} }),
@@ -40,7 +42,7 @@ async function run({ native, frame, user, mode = 'auto', search = '', finish = '
     };
     await runInNewContext(script, { window, location, document, fetch, sessionStorage,
         URLSearchParams, AbortSignal, setTimeout, clearTimeout, Date });
-    return { calls, hash: location.hash };
+    return { calls, hash: location.hash, click: listeners.click };
 }
 
 (async () => {
@@ -48,6 +50,11 @@ async function run({ native, frame, user, mode = 'auto', search = '', finish = '
                         { user: 'viewer' }, { mode: 'manual' }, { search: '?password=1' }]) {
         assert.deepEqual((await run(cfg)).calls, []);
     }
+    const { click } = await run({ mode: 'manual' });
+    const link = { target: '_blank' };
+    click({ target: { closest: selector => selector === '.loginDisclaimer a[href="/sso/login"]' ? link : null } });
+    assert.equal(link.target, '_self');
+
     const marks = {};
     assert.deepEqual((await run({ marks })).calls, ['/sso/login']);
     assert.deepEqual((await run({ marks })).calls, []);
