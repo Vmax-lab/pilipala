@@ -21,9 +21,14 @@ async function fixture(t, width, platform, type = 'Movie', ua = 'Desktop', touch
         Object.defineProperty(navigator, 'platform', {value: platform});
         window.opened = [];
         window.watched = [];
+        window.asked = [];
+        window.episodes = {next: [], all: []};
         window.ApiClient = {
             getCurrentUserId: () => 'viewer', serverId: () => 'server',
-            getItem: async () => ({Id: item, Type: type, MediaSources: [{Id:'v1'}, {Id:'v2'}]}),
+            getItem: async () => ({Id: item, Type: type, SeriesId: type === 'Season' ? 'show' : undefined,
+                MediaSources: ['Series', 'Season'].includes(type) ? undefined : [{Id:'v1'}, {Id:'v2'}]}),
+            getNextUpEpisodes: async query => { asked.push(['next', query]); return {Items: episodes.next}; },
+            getEpisodes: async (show, query) => { asked.push([show, query]); return {Items: episodes.all}; },
             setRequestHeaders: h => { h.Authorization = 'MediaBrowser fixture'; },
             markPlayed: async (...args) => watched.push(args)
         };
@@ -130,7 +135,7 @@ for (const [width, platform, type, primary] of [
 for (const [platform, ua, touch, type] of [
     ['MacIntel', 'Mobile', true, 'Movie'], ['MacIntel', 'Safari', true, 'Movie'],
     ['Win32', 'SmartTV', false, 'Episode'], ['Win32', 'Tablet', true, 'Episode'],
-    ['Linux', 'Desktop', false, 'Movie'], ['MacIntel', 'Desktop', false, 'Series']
+    ['Linux', 'Desktop', false, 'Movie'], ['MacIntel', 'Desktop', false, 'BoxSet']
 ]) test('no control for '+[platform,ua,type].join(' '), async t => {
     const {page, button} = await fixture(t, 390, platform, type, ua, touch);
     await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
@@ -166,4 +171,37 @@ test('clearing the preference restores web playback after reload', async t => {
     await button('本机播放').waitFor();
     await button('播放').press('Enter');
     assert.deepEqual(await page.evaluate(() => opened), ['web']);
+});
+
+const episode = (letter, number, played) => ({Id: letter.repeat(32), Type: 'Episode', Name: '片段', ParentIndexNumber: 2,
+    IndexNumber: number, UserData: {Played: played}, MediaSources: [{Id: 'main-' + number, DefaultSubtitleStreamIndex: 4}, {Id: 'other'}]});
+
+for (const [type, next, all, expected] of [
+    ['Series', [episode('d', 3, false)], [episode('e', 1, false)], 3],
+    ['Series', [], [episode('d', 1, true), episode('e', 2, true)], 1],
+    ['Season', [episode('f', 9, false)], [episode('d', 1, true), episode('e', 2, false)], 2]
+]) test(type + ' opens the episode Jellyfin would play: ' + expected, async t => {
+    const {page, requests, button} = await fixture(t, 390, 'MacIntel', type);
+    await page.evaluate(value => { window.episodes = value; }, {next, all});
+    await button('本机播放').click();
+    await button('打开').click();
+    await page.waitForFunction(() => opened.length === 1);
+    const chosen = [...next, ...all].find(e => e.IndexNumber === expected);
+    assert.deepEqual(requests.map(r => r[1]), [{item: chosen.Id, source: 'main-' + expected, subtitle: 4}]);
+    await page.getByText('S02E0' + expected + ' 片段').waitFor();
+    const asked = await page.evaluate(() => window.asked);
+    if (type === 'Season') assert.deepEqual([asked.length, asked[0][0], asked[0][1].SeasonId], [1, 'show', item]);
+    else assert.equal(asked[0][1].SeriesId, item);
+    await page.evaluate(() => { window.dispatchEvent(new Event('blur')); window.dispatchEvent(new Event('focus')); });
+    await button('标为已看完').click();
+    assert.deepEqual(await page.evaluate(() => watched), [['viewer', chosen.Id]]);
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+});
+
+test('a show without episodes says so', async t => {
+    const {page, requests, button} = await fixture(t, 320, 'MacIntel', 'Series');
+    await button('本机播放').click();
+    await button('打开').click();
+    await page.getByText('这里还没有可以播放的剧集。').waitFor();
+    assert.equal(requests.length, 0);
 });

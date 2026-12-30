@@ -1,6 +1,6 @@
 # 从网页用本机播放器打开
 
-在电影或单集详情页选好版本和字幕，点播放键旁的「本机播放」。Mac 默认用 [IINA](https://iina.io/)，Windows 默认用 [PotPlayer](https://potplayer.tv/)，两边都能选 [mpv](https://mpv.io/installation/)。第一次选择后，浏览器会记住设置。用旁边的下拉按钮修改。只有勾选「以后点播放都用它打开」，原播放键才会改用本机播放器。
+在电影或单集详情页选好版本和字幕，点播放键旁的「本机播放」。在整部剧或某一季的页面也能点，打开的是 Jellyfin 播放键会放的那一集：剧为接下来该看的一集，季为第一集没看过的，用默认版本和默认字幕，页面会写明是第几集。想换版本或字幕，进单集页再点。Mac 默认用 [IINA](https://iina.io/)，Windows 默认用 [PotPlayer](https://potplayer.tv/)，两边都能选 [mpv](https://mpv.io/installation/)。第一次选择后，浏览器会记住设置。用旁边的下拉按钮修改。只有勾选「以后点播放都用它打开」，原播放键才会改用本机播放器。
 
 - 需要系统已注册播放器协议，并允许浏览器启动应用。浏览器无法确认启动结果，几秒后仍没打开可按页面提示检查安装。无需额外脚本或本机服务。
 - IINA 和 mpv 打开的是一个合并地址（[EDL](https://github.com/mpv-player/mpv/blob/master/DOCS/edl-mpv.rst)），里面有片名、影片和所选的外挂文本字幕，字幕自动选中。PotPlayer 只传影片地址，字幕可点「下载所选字幕」后拖进去。

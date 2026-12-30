@@ -64,7 +64,22 @@
         return minutes + ':' + String(Math.floor(seconds % 60)).padStart(2, '0');
     }
 
+    // Same choice as Jellyfin's play button: next up for a show, first unwatched for a season.
+    async function episode(api, viewer, item) {
+        const query = {UserId:viewer, Fields:'MediaSources'};
+        const season = item.Type === 'Season';
+        if (!season) {
+            const next = await api.getNextUpEpisodes({...query, SeriesId:item.Id});
+            if (next.Items[0]) return next.Items[0];
+        }
+        const all = await api.getEpisodes(season ? item.SeriesId : item.Id, {...query,
+            IsVirtualUnaired:false, IsMissing:false, ...(season ? {SeasonId:item.Id} : {limit:100})});
+        return all.Items.find(e => !e.UserData?.Played) || all.Items[0];
+    }
+
     function attach(page, play, api, viewer, item, signal) {
+        const direct = ['Movie', 'Episode'].includes(item.Type);
+        let target = item;
         const controls = node('span', 'local-controls');
         const launch = node('button', 'emby-button button-flat detailButton local-launch');
         const icon = node('span', 'material-icons detailButton-icon open_in_new');
@@ -98,7 +113,7 @@
                 if (!valid()) return;
                 done.disabled = true;
                 try {
-                    await api.markPlayed(viewer, item.Id);
+                    await api.markPlayed(viewer, target.Id);
                     done.textContent = '已看完';
                 } catch (_) {
                     done.disabled = false;
@@ -117,9 +132,13 @@
         function handoff(name, result) {
             const {start, subtitle, sid} = result;
             const player = players[name];
-            const target = player.playlist ? result.playlist : result.video;
-            if (!target?.startsWith('/local-player/') || !Number.isFinite(start) ||
+            const path = player.playlist ? result.playlist : result.video;
+            if (!path?.startsWith('/local-player/') || !Number.isFinite(start) ||
                 (sid !== 'auto' && !Number.isInteger(sid))) throw Error();
+            if (!direct) {
+                const two = n => String(n ?? 0).padStart(2, '0');
+                status.append('S' + two(target.ParentIndexNumber) + 'E' + two(target.IndexNumber) + ' ' + target.Name);
+            }
             if (name === 'IINA' && result.dolby) status.append('这个版本只有杜比视界画面，IINA 里颜色会偏绿偏紫。');
             if (name !== 'IINA' && start > 0) status.append('上次看到 ' + timestamp(start));
             if (!player.playlist && subtitle?.startsWith('/local-player/')) {
@@ -141,7 +160,7 @@
                 status.append(help);
             }, 3500);
             const link = node('a', '');
-            link.href = player.open(location.origin + target, start, sid);
+            link.href = player.open(location.origin + path, start, sid);
             link.hidden = true;
             document.body.append(link);
             link.click();
@@ -156,16 +175,24 @@
             pending = true;
             launch.disabled = choose.disabled = true;
             try {
-                const versions = item.MediaSources || [];
-                const selected = page.querySelector('.selectSource')?.value;
-                const source = selected || (versions.length === 1 && versions[0].Id);
+                if (!direct) {
+                    const found = await episode(api, viewer, item);
+                    if (!valid()) return;
+                    if (!found) { status.textContent = '这里还没有可以播放的剧集。'; return; }
+                    target = found;
+                }
+                // Shows have no version or subtitle selectors of their own.
+                const versions = target.MediaSources || [];
+                const selected = direct && page.querySelector('.selectSource')?.value;
+                const source = selected || ((!direct || versions.length === 1) && versions[0]?.Id);
                 if (!source) throw Error();
-                const subtitle = Number(page.querySelector('.selectSubtitles')?.value ?? -1);
+                const subtitle = direct ? Number(page.querySelector('.selectSubtitles')?.value ?? -1) :
+                    versions[0].DefaultSubtitleStreamIndex ?? -1;
                 const headers = {'Content-Type': 'application/json'};
                 api.setRequestHeaders(headers);
                 const response = await fetch('/local-player/issue', {
                     method: 'POST', credentials: 'omit', cache: 'no-store', redirect: 'error', headers,
-                    body: JSON.stringify({item:item.Id, source, subtitle}), signal
+                    body: JSON.stringify({item:target.Id, source, subtitle}), signal
                 });
                 if (!response.ok) throw Error();
                 const result = await response.json();
@@ -218,7 +245,7 @@
         const controller = new AbortController();
         view = {play, id, viewer, controller};
         api.getItem(viewer, id).then(item => {
-            if (!controller.signal.aborted && item.Id === id && ['Movie', 'Episode'].includes(item.Type))
+            if (!controller.signal.aborted && item.Id === id && ['Movie', 'Episode', 'Series', 'Season'].includes(item.Type))
                 attach(page, play, api, viewer, item, controller.signal);
         }).catch(() => { /* Leave Jellyfin's play button untouched. */ });
     }
