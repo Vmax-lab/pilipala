@@ -93,6 +93,7 @@ for (const [width, platform, type, primary] of [
     assert.equal(requests.length, 0);
     await page.selectOption('.selectSource', 'v2');
     await play.click();
+    await page.getByLabel('播放器', {exact:true}).selectOption(primary);
     await button('打开').click();
     await page.waitForFunction(() => opened.length === 2);
     assert.deepEqual(requests, [['MediaBrowser fixture', {item, source:'v2', subtitle:2}]]);
@@ -185,6 +186,7 @@ for (const [type, next, all, expected] of [
     const {page, requests, button} = await fixture(t, 390, 'MacIntel', type);
     await page.evaluate(value => { window.episodes = value; }, {next, all});
     await button('本机播放').click();
+    await page.getByLabel('播放器', {exact:true}).selectOption('IINA');
     await button('打开').click();
     await page.waitForFunction(() => opened.length === 1);
     const chosen = [...next, ...all].find(e => e.IndexNumber === expected);
@@ -207,14 +209,12 @@ test('a show without episodes says so', async t => {
     assert.equal(requests.length, 0);
 });
 
-test('picker lists Plezy only on Mac, defaults to IINA, and updates its note', async t => {
+test('picker lists Plezy only on Mac, defaults to it, and updates its note', async t => {
     const mac = await fixture(t, 1440, 'MacIntel', 'Movie');
     await mac.button('本机播放').click();
     const macSelect = mac.page.getByLabel('播放器', {exact:true});
-    assert.deepEqual(await macSelect.locator('option').allTextContents(), ['IINA', 'Plezy', 'mpv']);
-    assert.equal(await macSelect.inputValue(), 'IINA');
-    await mac.page.getByText('本机播放进度不会自动同步。').waitFor();
-    await macSelect.selectOption('Plezy');
+    assert.deepEqual(await macSelect.locator('option').allTextContents(), ['Plezy', 'IINA', 'mpv']);
+    assert.equal(await macSelect.inputValue(), 'Plezy');
     await mac.page.getByText('第一次用要先在 Plezy 里登录本站，进度会自动同步。版本和字幕在 Plezy 里选。').waitFor();
     await macSelect.selectOption('mpv');
     await mac.page.getByText('本机播放进度不会自动同步。').waitFor();
@@ -286,4 +286,14 @@ test('Plezy handles empty shows and rejects invalid hex ids', async t => {
     await badEpisode.page.getByText(/无法获取播放链接/).waitFor();
     assert.deepEqual(await badEpisode.page.evaluate(() => opened), []);
     assert.equal(badEpisode.requests.length, 0);
+});
+
+test('a Mac choice saved before Plezy became the default is asked for again', async t => {
+    for (const [platform, saved, primary] of [['MacIntel', 'IINA', 'Plezy'], ['Win32', 'mpv', 'mpv']]) {
+        const {page, button} = await fixture(t, 1440, platform);
+        await page.evaluate(name => localStorage.setItem('pilipala.local-player', JSON.stringify({name, always:true})), saved);
+        await button('选择播放器').click();
+        assert.equal(await page.getByLabel('播放器', {exact:true}).inputValue(), primary);
+        assert.equal(await page.getByLabel('以后点播放都用它打开').isChecked(), platform === 'Win32');
+    }
 });

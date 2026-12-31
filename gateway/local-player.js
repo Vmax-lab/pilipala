@@ -15,11 +15,12 @@
         PotPlayer: {site: 'https://potplayer.tv/', open: url => 'potplayer://' + encodeURIComponent(url)},
         mpv: {site: 'https://mpv.io/installation/', playlist: true, open: url => 'mpv://' + encodeURIComponent(url)}
     };
-    const defaults = mac ? ['IINA', 'Plezy', 'mpv'] : ['PotPlayer', 'mpv'];
+    const defaults = mac ? ['Plezy', 'IINA', 'mpv'] : ['PotPlayer', 'mpv'];
     const note = name => players[name]?.client ?
         '第一次用要先在 Plezy 里登录本站，进度会自动同步。版本和字幕在 Plezy 里选。' :
         '本机播放进度不会自动同步。';
-    const storage = 'pilipala.local-player';
+    // Mac choices saved while IINA was the default are asked for once more.
+    const storage = mac ? 'pilipala.mac-player' : 'pilipala.local-player';
     function preference() {
         try {
             const value = JSON.parse(localStorage.getItem(storage));
