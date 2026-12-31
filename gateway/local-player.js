@@ -6,13 +6,19 @@
         navigator.userAgentData?.mobile || matchMedia('(pointer: coarse)').matches ||
         /Android|Mobile|iPhone|iPad|Tablet|Touch|Smart[- ]?TV|Tizen|WebOS|TV Safari|Xbox/i.test(navigator.userAgent)) return;
 
+    const hex = value => typeof value === 'string' && /^[a-f0-9]{32}$/.test(value);
     const players = {
         IINA: {site: 'https://iina.io/', playlist: true, open: (url, seconds, sid) =>
             'iina://weblink?url=' + encodeURIComponent(url) + '&mpv_start=' + seconds + '&mpv_sid=' + sid},
+        Plezy: {site: 'https://plezy.app/', client: true, open: (server, id) =>
+            'plezy://play?server=' + server + '&id=' + id},
         PotPlayer: {site: 'https://potplayer.tv/', open: url => 'potplayer://' + encodeURIComponent(url)},
         mpv: {site: 'https://mpv.io/installation/', playlist: true, open: url => 'mpv://' + encodeURIComponent(url)}
     };
-    const defaults = mac ? ['IINA', 'mpv'] : ['PotPlayer', 'mpv'];
+    const defaults = mac ? ['IINA', 'Plezy', 'mpv'] : ['PotPlayer', 'mpv'];
+    const note = name => players[name]?.client ?
+        '第一次用要先在 Plezy 里登录本站，进度会自动同步。版本和字幕在 Plezy 里选。' :
+        '本机播放进度不会自动同步。';
     const storage = 'pilipala.local-player';
     function preference() {
         try {
@@ -52,7 +58,9 @@
             dialog.close();
             onOpen(value.name);
         };
-        dialog.append(label, always, node('p', '', '本机播放进度不会自动同步。'), cancel, open);
+        const hint = node('p', '', note(select.value));
+        select.onchange = () => { hint.textContent = note(select.value); };
+        dialog.append(label, always, hint, cancel, open);
         dialog.onclose = () => dialog.remove();
         document.body.append(dialog);
         dialog.showModal();
@@ -103,11 +111,13 @@
 
         function returned() {
             if (!active || !away || document.hidden || !valid()) return;
-            active = false;
+            const player = active;
+            active = null;
             // A protocol confirmation can briefly blur the browser even if no app is installed.
             if (performance.now() - away > 1500) clearTimeout(timeout);
             away = 0;
             status.querySelector('.local-help')?.remove();
+            if (player.client) return;
             const done = node('button', 'emby-button button-flat', '标为已看完');
             done.onclick = async () => {
                 if (!valid()) return;
@@ -129,26 +139,25 @@
             else returned();
         }, {signal});
 
-        function handoff(name, result) {
-            const {start, subtitle, sid} = result;
+        function handoff(name, href, result) {
             const player = players[name];
-            const path = player.playlist ? result.playlist : result.video;
-            if (!path?.startsWith('/local-player/') || !Number.isFinite(start) ||
-                (sid !== 'auto' && !Number.isInteger(sid))) throw Error();
             if (!direct) {
                 const two = n => String(n ?? 0).padStart(2, '0');
                 status.append('S' + two(target.ParentIndexNumber) + 'E' + two(target.IndexNumber) + ' ' + target.Name);
             }
-            if (name === 'IINA' && result.dolby) status.append('这个版本只有杜比视界画面，IINA 里颜色会偏绿偏紫。');
-            if (name !== 'IINA' && start > 0) status.append('上次看到 ' + timestamp(start));
-            if (!player.playlist && subtitle?.startsWith('/local-player/')) {
-                const link = node('a', 'button-link', '下载所选字幕');
-                link.href = subtitle;
-                link.download = subtitle.split('/').pop();
-                status.append(link);
+            if (!player.client) {
+                const {start, subtitle} = result;
+                if (name === 'IINA' && result.dolby) status.append('这个版本只有杜比视界画面，IINA 里颜色会偏绿偏紫，可改用 Plezy。');
+                if (name !== 'IINA' && start > 0) status.append('上次看到 ' + timestamp(start));
+                if (!player.playlist && subtitle?.startsWith('/local-player/')) {
+                    const link = node('a', 'button-link', '下载所选字幕');
+                    link.href = subtitle;
+                    link.download = subtitle.split('/').pop();
+                    status.append(link);
+                }
             }
             away = 0;
-            active = true;
+            active = player;
             timeout = setTimeout(() => {
                 if (away || !valid()) return;
                 const help = node('span', 'local-help', '若未打开，请允许浏览器启动应用，或');
@@ -160,7 +169,7 @@
                 status.append(help);
             }, 3500);
             const link = node('a', '');
-            link.href = player.open(location.origin + path, start, sid);
+            link.href = href;
             link.hidden = true;
             document.body.append(link);
             link.click();
@@ -169,7 +178,7 @@
 
         async function open(name) {
             if (pending || !valid()) return;
-            active = false;
+            active = null;
             clearTimeout(timeout);
             status.replaceChildren();
             pending = true;
@@ -180,6 +189,13 @@
                     if (!valid()) return;
                     if (!found) { status.textContent = '这里还没有可以播放的剧集。'; return; }
                     target = found;
+                }
+                const player = players[name];
+                if (player.client) {
+                    const server = api.serverId?.();
+                    if (!hex(server) || !hex(target.Id)) throw Error();
+                    if (valid()) handoff(name, player.open(server, target.Id));
+                    return;
                 }
                 // Shows have no version or subtitle selectors of their own.
                 const versions = target.MediaSources || [];
@@ -196,7 +212,10 @@
                 });
                 if (!response.ok) throw Error();
                 const result = await response.json();
-                if (valid()) handoff(name, result);
+                const path = player.playlist ? result.playlist : result.video;
+                if (!path?.startsWith('/local-player/') || !Number.isFinite(result.start) ||
+                    (result.sid !== 'auto' && !Number.isInteger(result.sid))) throw Error();
+                if (valid()) handoff(name, player.open(location.origin + path, result.start, result.sid), result);
             } catch (_) {
                 if (valid()) status.textContent = '无法获取播放链接，请检查登录状态和播放权限。';
             } finally {
@@ -238,7 +257,7 @@
         if (view && view.play === play && view.id === id && view.viewer === viewer) return;
         view?.controller.abort();
         view = null;
-        if (!viewer || !/^[a-f0-9]{32}$/.test(id) || 'NativeShell' in window ||
+        if (!viewer || !hex(id) || 'NativeShell' in window ||
             document.documentElement.classList.contains('layout-tv') ||
             (query.has('serverId') && query.get('serverId') !== api.serverId())) return;
 

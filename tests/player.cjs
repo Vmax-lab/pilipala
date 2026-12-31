@@ -4,27 +4,28 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 const {test, before, after} = require('node:test');
 const item = 'a'.repeat(32);
+const server = '1'.repeat(32);
 const root = 'https://media.example.invalid';
 const video = '/local-player/' + item + '/v2/1234567890/' + 'b'.repeat(32) + '/' + 'c'.repeat(64) + '/video.mp4';
 let browser;
 before(async () => { browser = await chromium.launch(); });
 after(async () => browser?.close());
 
-async function fixture(t, width, platform, type = 'Movie', ua = 'Desktop', touch = false) {
+async function fixture(t, width, platform, type = 'Movie', ua = 'Desktop', touch = false, serverId = server) {
     const page = await browser.newPage({viewport: {width, height: 700}, userAgent: ua, hasTouch: touch});
     t.after(() => page.close());
     page.setDefaultTimeout(2500);
     const errors = [];
     page.on('pageerror', e => errors.push(e.message));
     t.after(() => assert.deepEqual(errors, []));
-    await page.addInitScript(({platform, type, item}) => {
+    await page.addInitScript(({platform, type, item, serverId}) => {
         Object.defineProperty(navigator, 'platform', {value: platform});
         window.opened = [];
         window.watched = [];
         window.asked = [];
         window.episodes = {next: [], all: []};
         window.ApiClient = {
-            getCurrentUserId: () => 'viewer', serverId: () => 'server',
+            getCurrentUserId: () => 'viewer', serverId: () => serverId,
             getItem: async () => ({Id: item, Type: type, SeriesId: type === 'Season' ? 'show' : undefined,
                 MediaSources: ['Series', 'Season'].includes(type) ? undefined : [{Id:'v1'}, {Id:'v2'}]}),
             getNextUpEpisodes: async query => { asked.push(['next', query]); return {Items: episodes.next}; },
@@ -40,7 +41,7 @@ async function fixture(t, width, platform, type = 'Movie', ua = 'Desktop', touch
                 opened.push(a.href);
             }
         });
-    }, {platform, type, item});
+    }, {platform, type, item, serverId});
     const requests = [];
     await page.route('**/*', route => {
         const request = route.request();
@@ -63,7 +64,7 @@ async function fixture(t, width, platform, type = 'Movie', ua = 'Desktop', touch
                 '<select class="selectSource"><option>v1</option><option>v2</option></select>' +
                 '<select class="selectSubtitles"><option value="2">字幕</option></select></div></body></html>'});
     });
-    await page.goto(root+'/web/#/details?id='+item+'&serverId=server');
+    await page.goto(root+'/web/#/details?id='+item+'&serverId='+serverId);
     return {page, requests, button: name => page.getByRole('button', {name, exact:true})};
 }
 
@@ -98,7 +99,7 @@ for (const [width, platform, type, primary] of [
     const url = root+video, edl = url.replace('video.mp4','play.edl');
     assert.deepEqual(await page.evaluate(() => opened), ['web', primary === 'IINA' ?
         'iina://weblink?url='+encodeURIComponent(edl)+'&mpv_start=12.75&mpv_sid=3' : 'potplayer://'+encodeURIComponent(url)]);
-    assert.equal(await page.getByText(/只有杜比视界画面/).count(), primary === 'IINA' ? 1 : 0);
+    assert.equal(await page.getByText('这个版本只有杜比视界画面，IINA 里颜色会偏绿偏紫，可改用 Plezy。').count(), primary === 'IINA' ? 1 : 0);
     await page.evaluate(() => { window.dispatchEvent(new Event('blur')); window.dispatchEvent(new Event('focus')); });
     await button('标为已看完').click();
     assert.deepEqual(await page.evaluate(() => watched), [['viewer', item]]);
@@ -204,4 +205,85 @@ test('a show without episodes says so', async t => {
     await button('打开').click();
     await page.getByText('这里还没有可以播放的剧集。').waitFor();
     assert.equal(requests.length, 0);
+});
+
+test('picker lists Plezy only on Mac, defaults to IINA, and updates its note', async t => {
+    const mac = await fixture(t, 1440, 'MacIntel', 'Movie');
+    await mac.button('本机播放').click();
+    const macSelect = mac.page.getByLabel('播放器', {exact:true});
+    assert.deepEqual(await macSelect.locator('option').allTextContents(), ['IINA', 'Plezy', 'mpv']);
+    assert.equal(await macSelect.inputValue(), 'IINA');
+    await mac.page.getByText('本机播放进度不会自动同步。').waitFor();
+    await macSelect.selectOption('Plezy');
+    await mac.page.getByText('第一次用要先在 Plezy 里登录本站，进度会自动同步。版本和字幕在 Plezy 里选。').waitFor();
+    await macSelect.selectOption('mpv');
+    await mac.page.getByText('本机播放进度不会自动同步。').waitFor();
+    await macSelect.selectOption('Plezy');
+    await mac.button('打开').click();
+    await mac.page.waitForFunction(() => opened.length === 1);
+    await mac.button('选择播放器').click();
+    assert.equal(await macSelect.inputValue(), 'Plezy');
+    await mac.page.getByText('第一次用要先在 Plezy 里登录本站，进度会自动同步。版本和字幕在 Plezy 里选。').waitFor();
+
+    const win = await fixture(t, 1440, 'Win32', 'Movie');
+    await win.button('本机播放').click();
+    const winSelect = win.page.getByLabel('播放器', {exact:true});
+    assert.deepEqual(await winSelect.locator('option').allTextContents(), ['PotPlayer', 'mpv']);
+    assert.equal(await winSelect.inputValue(), 'PotPlayer');
+    await win.page.getByText('本机播放进度不会自动同步。').waitFor();
+});
+
+for (const [type, next, all, expected, label] of [
+    ['Movie', [], [], item, null],
+    ['Episode', [], [], item, null],
+    ['Series', [episode('d', 3, false)], [episode('e', 1, false)], 'd'.repeat(32), 'S02E03 片段'],
+    ['Season', [episode('f', 9, false)], [episode('d', 1, true), episode('e', 2, false)], 'e'.repeat(32), 'S02E02 片段']
+]) test('Plezy opens ' + type + ' directly without issuing a ticket', async t => {
+    const {page, requests, button} = await fixture(t, 390, 'MacIntel', type);
+    await page.evaluate(value => { window.episodes = value; }, {next, all});
+    await button('本机播放').click();
+    await page.getByLabel('播放器', {exact:true}).selectOption('Plezy');
+    await button('打开').click();
+    await page.waitForFunction(() => opened.length === 1);
+    assert.equal(requests.length, 0);
+    assert.deepEqual(await page.evaluate(() => opened), ['plezy://play?server=' + server + '&id=' + expected]);
+    if (label) await page.getByText(label).waitFor();
+    assert.equal(await page.getByText(/上次看到/).count(), 0);
+    assert.equal(await page.getByText(/只有杜比视界画面/).count(), 0);
+    if (type === 'Episode') {
+        const help = page.getByRole('link', {name:'到官网下载 Plezy'});
+        await help.waitFor({timeout:6000});
+        assert.equal(await help.getAttribute('href'), 'https://plezy.app/');
+    }
+    await page.evaluate(() => { window.dispatchEvent(new Event('blur')); window.dispatchEvent(new Event('focus')); });
+    assert.equal(await button('标为已看完').count(), 0);
+});
+
+test('Plezy handles empty shows and rejects invalid hex ids', async t => {
+    const empty = await fixture(t, 320, 'MacIntel', 'Series');
+    await empty.button('本机播放').click();
+    await empty.page.getByLabel('播放器', {exact:true}).selectOption('Plezy');
+    await empty.button('打开').click();
+    await empty.page.getByText('这里还没有可以播放的剧集。').waitFor();
+    assert.deepEqual(await empty.page.evaluate(() => opened), []);
+    assert.equal(empty.requests.length, 0);
+
+    const badServer = await fixture(t, 320, 'MacIntel', 'Movie', 'Desktop', false, 'not-32-hex');
+    await badServer.button('本机播放').click();
+    await badServer.page.getByLabel('播放器', {exact:true}).selectOption('Plezy');
+    await badServer.button('打开').click();
+    await badServer.page.getByText(/无法获取播放链接/).waitFor();
+    assert.deepEqual(await badServer.page.evaluate(() => opened), []);
+    assert.equal(badServer.requests.length, 0);
+
+    const badEpisode = await fixture(t, 320, 'MacIntel', 'Series');
+    await badEpisode.page.evaluate(() => {
+        window.episodes = {next: [{Id: 'UPPER' + '0'.repeat(27), Type: 'Episode', Name: '坏编号', ParentIndexNumber: 1, IndexNumber: 1}], all: []};
+    });
+    await badEpisode.button('本机播放').click();
+    await badEpisode.page.getByLabel('播放器', {exact:true}).selectOption('Plezy');
+    await badEpisode.button('打开').click();
+    await badEpisode.page.getByText(/无法获取播放链接/).waitFor();
+    assert.deepEqual(await badEpisode.page.evaluate(() => opened), []);
+    assert.equal(badEpisode.requests.length, 0);
 });
