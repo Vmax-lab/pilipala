@@ -31,6 +31,7 @@ tar -cf - deploy/compose.yaml deploy/media.env.example |
     '
 tar -cf - deploy/compose.yaml deploy/media.env.example deploy/media-upgrade.sh \
     deploy/setup.py deploy/setup.json.example deploy/plugin.json.example tests/test_setup.py \
+    deploy/tidy_incoming.py tests/test_tidy.py \
     gateway/probe.sh gateway/probe_playback.py plugin tests/upgrade-busybox.sh |
     docker run --rm --network none --tmpfs /test:exec -w /test -i --entrypoint sh "$python" \
-        -ec 'tar xf -; python -ISB tests/test_setup.py -v; sh tests/upgrade-busybox.sh'
+        -ec 'tar xf -; python -ISB tests/test_setup.py -v; python -ISB tests/test_tidy.py -v; sh tests/upgrade-busybox.sh'

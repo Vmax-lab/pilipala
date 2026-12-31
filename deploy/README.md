@@ -101,6 +101,12 @@ sha256sum clip.mp4
 3. `pilipala.json` 的 `sample_item` 填这条记录的 32 位小写十六进制 ID，`sample_sha256` 填视频的 64 位小写摘要，`sample_title` 填维护者选定、已确认能刮削的测试标题和年份。该名称只用于临时树中核对真实刮削器，结果不写回正式库。验证 `moviepilot.token` 属于仍有效的管理身份，不在命令行传值。只经本机调用 [MoviePilot 动态路由](https://github.com/jxxghp/MoviePilot/blob/v3.4.0/app/adapters/web/plugin/routes.py#L158)。
 4. 手动确认探测账号的播放权限、Range 与挂载正常。夹具校验会额外读少量合成内容和元数据。播放探测仍按每十分钟一次及每日 300 MB 的原限额记账，既往成功、跳过和退避不作本次通过。
 
+## 清理来件空文件夹
+
+入库会把视频和字幕搬走，原文件夹留在来件目录。由运维每天定时运行一次，例如 `40 6 * * * PILIPALA_DIR=/etc/pilipala sh /opt/pilipala/deploy/tidy-incoming.sh /library/media/incoming`，参数是 OpenList 管理员看到的来件目录完整路径。
+
+只移走一天以上没有变动、里面各层都没有文件的文件夹，OpenList 会把它们放进网盘回收站。任何一次列目录失败或不完整，这次就什么都不删。令牌当场从 OpenList 容器取，只经标准输入传递。插件自己的账号仍然不需要删除权限。
+
 ## 每周提醒和按需升级
 
 ```sh
