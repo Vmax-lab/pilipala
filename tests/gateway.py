@@ -137,6 +137,15 @@ class Gateway(unittest.TestCase):
         body = dict(item=ITEM, source=ITEM, **options)
         return fetch('/local-player/issue', 'POST', body=json.dumps(body))
 
+    def test_resume_script(self):
+        headers = {}
+        status, _, body = fetch('/resume.js', response_headers=headers)
+        self.assertEqual((status, headers['Content-Type']), (200, 'application/javascript'))
+        self.assertTrue(body.strip())
+        for path in ('/web/', '/web/index.html'):
+            self.assertEqual(fetch(path)[2].count(b'import("/resume.js")'), 1)
+        self.assertNotIn(b'/resume.js', fetch('/web/main.js')[2])
+
     def test_local_player_assets(self):
         theme = b'<link rel="stylesheet" href="/theme.css">'
         for path in ('/web/', '/web/index.html'):
@@ -149,9 +158,12 @@ class Gateway(unittest.TestCase):
         self.assertTrue(css.strip())
         self.assertNotIn(theme, fetch('/web/main.js')[2])
         if os.environ.get('TEST_PLAYER_OFF'):
-            original = b'<html><head><script defer src="/sso.js" data-auto="auto" data-finish="0"></script>' + theme + b'</head><body>fixture</body></html>'
+            original = b'<script defer src="/sso.js" data-auto="auto" data-finish="0"></script>'
             for path in ('/web/', '/web/index.html'):
-                self.assertEqual(fetch(path)[2], original)
+                html = fetch(path)[2]
+                self.assertIn(original, html)
+                self.assertNotIn(b'/local-player', html)
+                self.assertIn(b'/resume.js', html)
             for path in ('/local-player.js', '/local-player.css', '/local-player/issue'):
                 self.denied(404, path)
             return
