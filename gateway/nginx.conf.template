@@ -89,6 +89,11 @@ http {
             default_type application/javascript;
             add_header Cache-Control "no-store" always;
         }
+        location = /theme.css {
+            alias /etc/nginx/templates/theme.css;
+            default_type text/css;
+            add_header Cache-Control "no-store" always;
+        }
         location = /local-player.css {
             if ($local_player_assets = "") { return 404; }
             alias /etc/nginx/templates/local-player.css;
@@ -212,7 +217,7 @@ http {
                 proxy_hide_header Cache-Control;
                 add_header Cache-Control "private, no-store" always;
                 add_header Referrer-Policy "no-referrer" always;
-                sub_filter '</head>' '$sso_script$local_player_assets</head>';
+                sub_filter '</head>' '$sso_script$local_player_assets<link rel="stylesheet" href="/theme.css"></head>';
             }
             location ~* ^/Items/[^/]+/PlaybackInfo/?$ {
                 client_body_buffer_size 1m;
