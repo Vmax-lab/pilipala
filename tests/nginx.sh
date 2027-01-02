@@ -12,7 +12,7 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 1' INT TERM
-COPYFILE_DISABLE=1 tar -C gateway -cf - nginx.conf.template play.js ticket.js local-player.js local-player.css sso.js probe.sh probe_playback.py |
+COPYFILE_DISABLE=1 tar -C gateway -cf - nginx.conf.template play.js ticket.js local-player.js local-player.css theme.css resume.js sso.js probe.sh probe_playback.py |
     docker run --rm -i --network none -v "$templates:/tmpl" --entrypoint tar "$nginx" -xf - -C /tmpl
 docker run --rm -i --network none -v "$templates:/tmpl:ro" --entrypoint sh "$nginx" < tests/probe-busybox.sh
 docker run --rm -i --network none -v "$library:/library" --entrypoint sh "$nginx" <<'SUBS'
